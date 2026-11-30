@@ -31,6 +31,15 @@
     4) ترميز كلمة مرور القاعدة ذات الرموز (@ : / ? #) تلقائياً عند الاتصال.
     5) كتابة سجل النشاط (audit) لم تعد تُسقط الدخول عند فشلها، وسجل
        المالك التالف يعطي «كلمة مرور غير صحيحة» بدل انهيار الطلب.
+  • خ5 — الجديد في هذا الإصدار (علاج ثقل اللوحة):
+    1) سرعة: اتصال قاعدة واحد معاد استخدامه لكل العمليات بدل فتح اتصال
+       جديد (مصافحة TLS + دخول) مع كل نقرة — مع قواعد Neon الخارجية
+       كان كل فتح يكلف مئات أجزاء الثانية تتراكم بوضوح في كل عملية.
+    2) إعادة اتصال تلقائية صامتة عند قطع الاتصال بعد سبات الخدمة أو
+       سبات Neon، وفحص SELECT 1 بعد خمول طويل.
+    3) keep-alive: نبضة كل 10 دقائق إلى الرابط العام (RENDER_EXTERNAL_URL
+       أو KEEP_ALIVE_URLS) تمنع نوم خدمة Render، ونبضة SELECT 1 تمنع
+       سبات حساب Neon — وKEEP_ALIVE=0 يعطله كلياً.
 الأمان: كلمة مرور المالك PBKDF2-HMAC-SHA256 (200k)، جلسات موقّعة
 HMAC في كوكي HttpOnly، رأس X-Requested-With على كل تعديل.
 التشغيل: PORT=8080 ADMIN_PASSWORD=... python control_panel.py
@@ -45,6 +54,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote as _urlquote
@@ -68,7 +78,7 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P4 (ختم 4 — تشخيص ذاتي: بلا 500 صامت + فحص القاعدة في /health)"
+PANEL_VERSION = "P5 (ختم 5 — سرعة: اتصال معاد الاستخدام + نبضة keep-alive)"
 
 # خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
 # حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
@@ -263,12 +273,23 @@ def _mark_db(ok, err=""):
     _db_status["mode"] = "postgres" if USE_PG else "sqlite"
 
 
+_pg_pool = {"cn": None, "cr": None, "last": 0.0}
+_pg_lock = threading.RLock()
+_PG_PING_IDLE = 30.0  # ثواني خمول بعدها نفحص الاتصال بـ SELECT 1 قبل الاستخدام
+
+
 class _PgConn:
-    """غلاف psycopg2 يتصرف مثل اتصال sqlite3 داخل الكود:
-    • يحوّل العلامة ? تلقائياً إلى %s
-    • يضيف RETURNING id لإدخالات الجداول ذات المفتاح التسلسلي
-      (companies / audit_log / push_log) فيصبح lastrowid صحيحاً
-    • يلتزم عند الخروج من with، يرجع للخلف عند الخطأ، ويغلق الاتصال
+    """غلاف psycopg2 يتصرف مثل اتصال sqlite3 داخل الكود (خ5):
+    • إعادة استخدام اتصال واحد حي لكل العمليات بدل فتح اتصال جديد
+      (مصافحة TLS + دخول) مع كل نقرة — هذا كان سبب ثقل اللوحة بوضوح
+      مع قواعد Neon/Supabase الخارجية: كل عملية كانت تفتح اتصالاً.
+    • قفل RLock يحمي الاتصال المشترك بين خيط الواجهة وخيوط
+      run_in_executor (فحص الاتصال و features_effective).
+    • فحص SELECT 1 بعد خمول يتجاوز 30 ثانية، وإعادة اتصال تلقائية
+      بمحاولة واحدة داخل execute عند قطع الاتصال بعد سبات Render
+      أو سبات Neon — بلا خطأ يظهر للمستخدم.
+    • يحوّل العلامة ? تلقائياً إلى %s ويضيف RETURNING id لإدخالات
+      الجداول ذات المفتاح التسلسلي كما في P3/P4.
     """
     _WITH_ID = ("companies", "audit_log", "push_log")
 
@@ -278,12 +299,23 @@ class _PgConn:
         self._cr = None
         self._ret = None
 
-    def __enter__(self):
+    @staticmethod
+    def _reset():
+        """إغلاق الاتصال المخزن كلياً (اتصال ميت بعد السبات)."""
+        for k in ("cn", "cr"):
+            try:
+                if _pg_pool[k] is not None:
+                    _pg_pool[k].close()
+            except Exception:
+                pass
+            _pg_pool[k] = None
+
+    def _connect(self):
+        """اتصال جديد — محاولتان: الرابط كما هو ثم بكلمة مرور مرمّزة."""
         if psycopg2 is None:
-            _mark_db(False, "psycopg2 غير مثبت في الخدمة — أضف psycopg2-binary إلى requirements.txt ثم أعد النشر")
+            _mark_db(False, "psycopg2 غير مثبت في الخدمة — أضف psycopg2-binary "
+                            "إلى requirements.txt ثم أعد النشر")
             raise RuntimeError(_db_status["error"])
-        # خ4: محاولتان — الرابط كما هو ثم نسخة بكلمة مرور مرمّزة،
-        # ورسالة خطأ عربية مقروءة بدل 500 صامت.
         dsns = [self._dsn]
         fx = _dsn_fixed(self._dsn)
         if fx != self._dsn:
@@ -291,27 +323,57 @@ class _PgConn:
         last = None
         for dsn in dsns:
             try:
-                self._cn = psycopg2.connect(dsn)
-                self._cr = self._cn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-                _mark_db(True)
-                return self
+                cn = psycopg2.connect(dsn)
+                _pg_pool["cn"] = cn
+                _pg_pool["cr"] = cn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                _pg_pool["last"] = time.time()
+                return cn
             except Exception as e:
                 last = e
         _mark_db(False, "فشل الاتصال بقاعدة اللوحة: " + _pg_err(last))
         raise RuntimeError(_db_status["error"])
 
+    def __enter__(self):
+        _pg_lock.acquire()
+        try:
+            cn = _pg_pool["cn"]
+            if cn is None or cn.closed:
+                cn = self._connect()
+            elif (time.time() - _pg_pool["last"]) > _PG_PING_IDLE:
+                try:
+                    p = cn.cursor()
+                    p.execute("SELECT 1")
+                    p.close()
+                    _pg_pool["last"] = time.time()
+                except Exception:
+                    self._reset()
+                    cn = self._connect()
+            self._cn = cn
+            self._cr = _pg_pool["cr"]
+            if self._cr is None:
+                self._cr = cn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                _pg_pool["cr"] = self._cr
+            _mark_db(True)
+            return self
+        except Exception:
+            _pg_lock.release()
+            raise
+
     def __exit__(self, et, ev, tb):
         try:
             if et is None:
-                self._cn.commit()
+                try:
+                    self._cn.commit()
+                except Exception as e:
+                    log.warning("تعذر إتمام commit: %s", _pg_err(e))
             else:
-                self._cn.rollback()
+                try:
+                    self._cn.rollback()
+                except Exception:
+                    pass
+            _pg_pool["last"] = time.time()
         finally:
-            try:
-                self._cr.close()
-                self._cn.close()
-            except Exception:
-                pass
+            _pg_lock.release()
         return False
 
     @staticmethod
@@ -328,10 +390,18 @@ class _PgConn:
 
     def execute(self, sql, params=()):
         q = self._sql(sql)
-        self._cr.execute(q, tuple(params))
+        try:
+            self._cr.execute(q, tuple(params))
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            # خ5: اتصال ميت بعد السبات — أعد الاتصال وكرر العملية مرة واحدة
+            self._reset()
+            self._cn = self._connect()
+            self._cr = _pg_pool["cr"]
+            self._cr.execute(q, tuple(params))
         self._ret = None
         if "returning" in q.lower():
             self._ret = self._cr.fetchone()
+        _pg_pool["last"] = time.time()
         return self
 
     @property
@@ -349,7 +419,11 @@ class _PgConn:
         return [dict(r) for r in self._cr.fetchall()]
 
     def commit(self):
-        self._cn.commit()
+        try:
+            self._cn.commit()
+        except Exception as e:
+            log.warning("تعذر إتمام commit: %s", _pg_err(e))
+        _pg_pool["last"] = time.time()
 
     def executescript(self, script):
         for stmt in [s.strip() for s in script.split(";") if s.strip()]:
@@ -1149,7 +1223,10 @@ async def h_health(request):
                "storage": _db_status["mode"],
                "db_ok": _db_status["ok"],
                "db_error": _db_status["error"],
-               "degraded": _db_status["degraded"]})
+               "degraded": _db_status["degraded"],
+               "keep_alive": {"on": bool(KEEP_ALIVE_ON and _ka_urls()),
+                              "interval_s": KEEP_ALIVE_INTERVAL,
+                              "targets": len(_ka_urls())}})
 
 
 async def h_setup(request):
@@ -1359,9 +1436,77 @@ async def h_restore(request):
     return jr({"ok": True, "companies": n})
 
 
+# ═══════════════ خ5: إبقاء الخدمة صاهية keep-alive ═══════════════
+# خدمة Render المجانية تنام بعد 15 دقيقة بلا طلبات وأول طلب بعدها
+# يستغرق نحو 50 ثانية — النبضة الداخلية كل 10 دقائق إلى الرابط العام
+# تمنع النوم تماماً. تنبيه الخطة المجانية: 750 ساعة تشغيل شهرياً لكل
+# الحساب — خدمة واحدة صاهية 24/7 تستهلك نحو 730 ساعة، وخدمتان صاهيتان
+# معاً يتجاوزان الحد.
+KEEP_ALIVE_ON = os.environ.get("KEEP_ALIVE", "1").strip().lower() \
+    not in ("0", "false", "no")
+KEEP_ALIVE_URLS = [u.strip() for u in
+                   (os.environ.get("KEEP_ALIVE_URLS", "") or "").split(",")
+                   if u.strip().startswith("http")]
+try:
+    KEEP_ALIVE_INTERVAL = int(os.environ.get("KEEP_ALIVE_INTERVAL", "600") or 600)
+except ValueError:
+    KEEP_ALIVE_INTERVAL = 600
+KEEP_ALIVE_INTERVAL = min(1800, max(60, KEEP_ALIVE_INTERVAL))
+
+
+def _ka_urls():
+    urls = list(KEEP_ALIVE_URLS)
+    self_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if self_url:
+        urls = [self_url + "/health"] + urls
+    return urls
+
+
+async def _keep_alive_loop(app):
+    urls = _ka_urls()
+    if not urls:
+        log.warning("keep-alive معطل — لا RENDER_EXTERNAL_URL ولا KEEP_ALIVE_URLS: "
+                    "الخدمة ستسبت بعد 15 دقيقة بلا استخدام.")
+        return
+    log.info("keep-alive مفعّل: نبضة كل %d ثانية إلى %d رابط — الخدمة لن تنام.",
+             KEEP_ALIVE_INTERVAL, len(urls))
+    to = ClientTimeout(total=30)
+    async with ClientSession() as sess:
+        while True:
+            await asyncio.sleep(KEEP_ALIVE_INTERVAL)
+            for u in urls:
+                try:
+                    async with sess.get(u, timeout=to) as r:
+                        await r.read()
+                    log.info("keep-alive: %s → %d", u, r.status)
+                except Exception as e:
+                    log.warning("keep-alive: فشلت نبضة %s: %s", u, e)
+            # نبضة قاعدة اللوحة نفسها حتى لا يسبت حساب Neon/Supabase
+            # (خطته المجانية تعلق الحساب بعد دقائق خمول)
+            if USE_PG:
+                try:
+                    with _conn() as c:
+                        c.execute("SELECT 1")
+                except Exception as e:
+                    log.warning("keep-alive: نبضة القاعدة فشلت: %s", _pg_err(e))
+
+
+async def _start_keep_alive(app):
+    if KEEP_ALIVE_ON:
+        app["keep_alive_task"] = asyncio.create_task(_keep_alive_loop(app))
+
+
+async def _stop_keep_alive(app):
+    t = app.get("keep_alive_task")
+    if t:
+        t.cancel()
+
+
 def build_app():
     app = web.Application(middlewares=[db_err_mw, auth_mw],
                           client_max_size=2 * 1024 * 1024)  # خ4: أولاً الأخطاء المقروءة
+    app.on_startup.append(_start_keep_alive)
+    app.on_cleanup.append(_stop_keep_alive)
     # خ3: كل مسار يُسجَّل مرتين — على الجذر (النشر المستقل على Render) وتحت
     # البادئة /companies (الرابط المستخدم في تطبيق المخزون والدمج داخل بوت
     # الشركة). سابقاً كانت المسارات على الجذر فقط فكان /companies/ يعطي 404.
