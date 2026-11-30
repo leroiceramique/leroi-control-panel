@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""═══════════════════════════════════════════════════════════════════
-لوحة تحكم الشركات — الإصدار P1 (ختم 1)
+"""═════════════════════════════════════════════════════════════════
+لوحة تحكم الشركات — الإصدار P3 (ختم 3)
 تطبيق مستقل واحد الملف يديره المالك:
   • الشركات (تطبيقات فرعية): كل شركة = تطبيق خاص بعمالها، بمفتاح تكامل
     ورابط خدمة ورابط قاعدة بيانات اختياري.
@@ -15,10 +15,16 @@
     (app_settings عبر psycopg2). كل دفع يُسجَّل بنتيجته الحقيقية.
   • فحص حي: اختبار خدمة الشركة + قاعدتها وعرض النتيجة كما هي.
   • سجل نشاط كامل + محاولات دخول محمية بقفل مؤقت.
+  • خ3 — الجديد في هذا الإصدار:
+    1) المسار /companies يعمل على النشر المستقل أيضاً (كل المسارات
+       مسجّلة على الجذر وتحت /companies معاً) — أُصلح خطأ 404.
+    2) تخزين دائم: PANEL_DB_URL (Postgres خارجي مثل Neon/Supabase) —
+       بيانات اللوحة لا تُمسح عند نشر Render أو سبات الخطة المجانية.
+    3) زر نسخة احتياطية/استعادة JSON داخل اللوحة (سجل النشاط).
 الأمان: كلمة مرور المالك PBKDF2-HMAC-SHA256 (200k)، جلسات موقّعة
 HMAC في كوكي HttpOnly، رأس X-Requested-With على كل تعديل.
 التشغيل: PORT=8080 ADMIN_PASSWORD=... python control_panel.py
-═══════════════════════════════════════════════════════════════════"""
+═════════════════════════════════════════════════════════════════"""
 import asyncio
 import hashlib
 import hmac
@@ -35,20 +41,33 @@ from aiohttp import web, ClientSession, ClientTimeout
 
 try:
     import psycopg2
-except Exception:  # الدفع المباشر اختياري — بدون المكتبة تبقى بوابة HTTP
+    import psycopg2.extras
+except Exception:  # الدفع المباشر والتخزين الدائم اختياريان — بلا المكتبة يبقى SQLite
     psycopg2 = None
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("PANEL_DB") or os.path.join(APP_DIR, "panel_data.db")
 PORT = int(os.environ.get("PORT", "8080"))
 ADMIN_PASSWORD_ENV = os.environ.get("ADMIN_PASSWORD", "").strip()
+# خ3: رابط Postgres خارجي دائم (Neon/Supabase/أي postgres). عند ضبطه تصبح
+# كل بيانات اللوحة في قاعدة خارجية لا يمسحها نشر Render ولا سبات الخطة المجانية.
+PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
+                or os.environ.get("DATABASE_URL") or "").strip()
+USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P2 (ختم 2 — جاهزة للدمج داخل بوت الشركة)"
+PANEL_VERSION = "P3 (ختم 3 — مسار /companies + تخزين دائم)"
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [PANEL] %(levelname)s %(message)s")
 log = logging.getLogger("panel")
+
+if USE_PG and psycopg2 is None:
+    log.error("PANEL_DB_URL مضبوط لكن psycopg2 غير مثبت — التراجع إلى SQLite المحلي.")
+    USE_PG = False
+if not USE_PG and PANEL_DB_URL:
+    log.warning("PANEL_DB_URL لا يبدأ بـ postgres:// أو postgresql:// — تم تجاهله؛ "
+                "التخزين يبقى SQLite محلياً.")
 
 # ── كتالوج ميزات تطبيق المخزون (افتراضي لكل شركة جديدة) ──
 # kind: bool = مفتاح تشغيل/إطفاء، limit = حد رقمي يفرضه تطبيق الشركة
@@ -79,9 +98,203 @@ PLANS = {
     "permanent": ("دائم", None),
 }
 
-# ═══════════════ طبقة SQLite ═══════════════
+# ═══════════════ طبقة التخزين: SQLite محلي أو Postgres خارجي دائم ═══════════════
+
+SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS admin_user (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    username TEXT NOT NULL,
+    pw_salt TEXT NOT NULL,
+    pw_hash TEXT NOT NULL,
+    iterations INTEGER NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS companies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    contact TEXT DEFAULT '',
+    service_url TEXT DEFAULT '',
+    db_url TEXT DEFAULT '',
+    integration_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    notes TEXT DEFAULT '',
+    created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS company_features (
+    company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (company_id, key));
+CREATE TABLE IF NOT EXISTS subscriptions (
+    company_id INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL,
+    price REAL DEFAULT 0,
+    start_date TEXT DEFAULT '',
+    end_date TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    action TEXT NOT NULL,
+    company_id INTEGER,
+    details TEXT DEFAULT '',
+    ip TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS push_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    company_id INTEGER,
+    ok INTEGER NOT NULL,
+    method TEXT DEFAULT '',
+    detail TEXT DEFAULT '');
+"""
+
+PG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS admin_user (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    username TEXT NOT NULL,
+    pw_salt TEXT NOT NULL,
+    pw_hash TEXT NOT NULL,
+    iterations INTEGER NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS companies (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    contact TEXT DEFAULT '',
+    service_url TEXT DEFAULT '',
+    db_url TEXT DEFAULT '',
+    integration_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    notes TEXT DEFAULT '',
+    created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS company_features (
+    company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (company_id, key));
+CREATE TABLE IF NOT EXISTS subscriptions (
+    company_id INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL,
+    price REAL DEFAULT 0,
+    start_date TEXT DEFAULT '',
+    end_date TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id SERIAL PRIMARY KEY,
+    ts TEXT NOT NULL,
+    action TEXT NOT NULL,
+    company_id INTEGER,
+    details TEXT DEFAULT '',
+    ip TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS push_log (
+    id SERIAL PRIMARY KEY,
+    ts TEXT NOT NULL,
+    company_id INTEGER,
+    ok INTEGER NOT NULL,
+    method TEXT DEFAULT '',
+    detail TEXT DEFAULT '');
+"""
+
+
+def _pg_dsn():
+    dsn = PANEL_DB_URL
+    if "sslmode=" not in dsn:
+        dsn += ("&" if "?" in dsn else "?") + "sslmode=require"
+    if "connect_timeout=" not in dsn:
+        dsn += ("&" if "?" in dsn else "?") + "connect_timeout=10"
+    return dsn
+
+
+class _PgConn:
+    """غلاف psycopg2 يتصرف مثل اتصال sqlite3 داخل الكود:
+    • يحوّل العلامة ? تلقائياً إلى %s
+    • يضيف RETURNING id لإدخالات الجداول ذات المفتاح التسلسلي
+      (companies / audit_log / push_log) فيصبح lastrowid صحيحاً
+    • يلتزم عند الخروج من with، يرجع للخلف عند الخطأ، ويغلق الاتصال
+    """
+    _WITH_ID = ("companies", "audit_log", "push_log")
+
+    def __init__(self, dsn):
+        self._dsn = dsn
+        self._cn = None
+        self._cr = None
+        self._ret = None
+
+    def __enter__(self):
+        self._cn = psycopg2.connect(self._dsn)
+        self._cr = self._cn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        return self
+
+    def __exit__(self, et, ev, tb):
+        try:
+            if et is None:
+                self._cn.commit()
+            else:
+                self._cn.rollback()
+        finally:
+            try:
+                self._cr.close()
+                self._cn.close()
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    def _sql(sql):
+        q = str(sql).replace("?", "%s")
+        low = q.lstrip().lower()
+        if low.startswith("insert into") and "returning" not in low:
+            for t in _PgConn._WITH_ID:
+                pre = "insert into " + t
+                if low.startswith(pre) and low[len(pre):][:1] in (" ", "("):
+                    q += " RETURNING id"
+                    break
+        return q
+
+    def execute(self, sql, params=()):
+        q = self._sql(sql)
+        self._cr.execute(q, tuple(params))
+        self._ret = None
+        if "returning" in q.lower():
+            self._ret = self._cr.fetchone()
+        return self
+
+    @property
+    def lastrowid(self):
+        try:
+            return int(self._ret["id"]) if self._ret else 0
+        except Exception:
+            return 0
+
+    def fetchone(self):
+        r = self._cr.fetchone()
+        return dict(r) if r is not None else None
+
+    def fetchall(self):
+        return [dict(r) for r in self._cr.fetchall()]
+
+    def commit(self):
+        self._cn.commit()
+
+    def executescript(self, script):
+        for stmt in [s.strip() for s in script.split(";") if s.strip()]:
+            self._cr.execute(stmt)
+
 
 def _conn():
+    if USE_PG:
+        return _PgConn(_pg_dsn())
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
@@ -101,58 +314,7 @@ def _secret():
 
 def init_db():
     with _conn() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS meta (
-            key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS admin_user (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            username TEXT NOT NULL,
-            pw_salt TEXT NOT NULL,
-            pw_hash TEXT NOT NULL,
-            iterations INTEGER NOT NULL,
-            created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS sessions (
-            token TEXT PRIMARY KEY,
-            expires_at TEXT NOT NULL,
-            created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS companies (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            contact TEXT DEFAULT '',
-            service_url TEXT DEFAULT '',
-            db_url TEXT DEFAULT '',
-            integration_key TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'active',
-            notes TEXT DEFAULT '',
-            created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS company_features (
-            company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
-            key TEXT NOT NULL,
-            value TEXT NOT NULL,
-            PRIMARY KEY (company_id, key));
-        CREATE TABLE IF NOT EXISTS subscriptions (
-            company_id INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
-            plan TEXT NOT NULL,
-            price REAL DEFAULT 0,
-            start_date TEXT DEFAULT '',
-            end_date TEXT DEFAULT '',
-            note TEXT DEFAULT '',
-            updated_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT NOT NULL,
-            action TEXT NOT NULL,
-            company_id INTEGER,
-            details TEXT DEFAULT '',
-            ip TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS push_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT NOT NULL,
-            company_id INTEGER,
-            ok INTEGER NOT NULL,
-            method TEXT DEFAULT '',
-            detail TEXT DEFAULT '');
-        """)
+        c.executescript(PG_SCHEMA if USE_PG else SQLITE_SCHEMA)
         c.execute("DELETE FROM sessions WHERE expires_at < ?", (_now_iso(),))
         c.commit()
     if ADMIN_PASSWORD_ENV and not admin_exists():
@@ -677,6 +839,111 @@ def overview():
     }
 
 
+# ═══════════════ نسخة احتياطية JSON (كل جداول اللوحة) ═══════════════
+
+BACKUP_FORMAT = "panel-backup-1"
+
+
+def backup_dump():
+    with _conn() as c:
+        d = {
+            "format": BACKUP_FORMAT,
+            "exported_at": _now_iso(),
+            "version": PANEL_VERSION,
+            "admin_user": [dict(r) for r in c.execute("SELECT * FROM admin_user").fetchall()],
+            "companies": [dict(r) for r in c.execute(
+                "SELECT * FROM companies ORDER BY id").fetchall()],
+            "company_features": [dict(r) for r in c.execute(
+                "SELECT * FROM company_features").fetchall()],
+            "subscriptions": [dict(r) for r in c.execute(
+                "SELECT * FROM subscriptions").fetchall()],
+            "audit_log": [dict(r) for r in c.execute(
+                "SELECT * FROM audit_log ORDER BY id DESC LIMIT 500").fetchall()],
+            "push_log": [dict(r) for r in c.execute(
+                "SELECT * FROM push_log ORDER BY id DESC LIMIT 300").fetchall()],
+        }
+    d["audit_log"].reverse()
+    d["push_log"].reverse()
+    return d
+
+
+def backup_restore(d):
+    """يستبدل كل بيانات اللوحة بمحتوى النسخة — يعيد عدد الشركات أو يرفع خطأ.
+    ذرية: إما تُكتب كل النسخة أو لا شيء (المعاملة ترجع للخلف عند أي خطأ)."""
+    if not isinstance(d, dict) or d.get("format") != BACKUP_FORMAT:
+        raise ValueError("الملف ليس نسخة لوحة صالحة (panel-backup-1).")
+    cos = d.get("companies")
+    if not isinstance(cos, list) or not cos:
+        raise ValueError("النسخة بلا قائمة شركات.")
+    for co in cos:
+        if not isinstance(co, dict) or not str(co.get("name") or "").strip() \
+                or not co.get("id"):
+            raise ValueError("سطر شركة تالف داخل النسخة (الاسم والمعرّف إلزاميان).")
+    feats = [f for f in (d.get("company_features") or []) if isinstance(f, dict)]
+    subs = [s for s in (d.get("subscriptions") or []) if isinstance(s, dict)]
+    audits = [a for a in (d.get("audit_log") or []) if isinstance(a, dict)][-500:]
+    pushes = [p for p in (d.get("push_log") or []) if isinstance(p, dict)][-300:]
+    admin = (d.get("admin_user") or [])[:1]
+    with _conn() as c:
+        for t in ("push_log", "audit_log", "subscriptions", "company_features", "companies",
+                  "admin_user"):
+            c.execute("DELETE FROM " + t)
+        if admin and admin[0].get("username"):
+            a = admin[0]
+            c.execute("INSERT INTO admin_user (id, username, pw_salt, pw_hash, iterations, "
+                      "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                      (1, str(a["username"])[:40], str(a.get("pw_salt") or ""),
+                       str(a.get("pw_hash") or ""),
+                       int(a.get("iterations") or PBKDF2_ITERS),
+                       str(a.get("created_at") or _now_iso())))
+        for co in cos:
+            c.execute("INSERT INTO companies (id, name, contact, service_url, db_url, "
+                      "integration_key, status, notes, created_at) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      (int(co["id"]), str(co["name"])[:80],
+                       str(co.get("contact") or "")[:120],
+                       str(co.get("service_url") or ""), str(co.get("db_url") or ""),
+                       str(co.get("integration_key") or ""),
+                       "paused" if co.get("status") == "paused" else "active",
+                       str(co.get("notes") or "")[:300],
+                       str(co.get("created_at") or _now_iso())))
+        for f in feats:
+            c.execute("INSERT INTO company_features (company_id, key, value) VALUES (?, ?, ?) "
+                      "ON CONFLICT (company_id, key) DO UPDATE SET value=excluded.value",
+                      (int(f.get("company_id") or 0), str(f.get("key") or "")[:60],
+                       str(f.get("value") or "")))
+        for s in subs:
+            c.execute("INSERT INTO subscriptions (company_id, plan, price, start_date, "
+                      "end_date, note, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                      "ON CONFLICT (company_id) DO UPDATE SET plan=excluded.plan, "
+                      "price=excluded.price, start_date=excluded.start_date, "
+                      "end_date=excluded.end_date, note=excluded.note, "
+                      "updated_at=excluded.updated_at",
+                      (int(s.get("company_id") or 0), str(s.get("plan") or "trial"),
+                       float(s.get("price") or 0), str(s.get("start_date") or ""),
+                       str(s.get("end_date") or ""), str(s.get("note") or "")[:200],
+                       str(s.get("updated_at") or _now_iso())))
+        for a in audits:
+            c.execute("INSERT INTO audit_log (ts, action, company_id, details, ip) "
+                      "VALUES (?, ?, ?, ?, ?)",
+                      (str(a.get("ts") or _now_iso()), str(a.get("action") or "")[:60],
+                       a.get("company_id"), str(a.get("details") or "")[:500],
+                       str(a.get("ip") or "")[:64]))
+        for p in pushes:
+            c.execute("INSERT INTO push_log (ts, company_id, ok, method, detail) "
+                      "VALUES (?, ?, ?, ?, ?)",
+                      (str(p.get("ts") or _now_iso()), p.get("company_id"),
+                       1 if p.get("ok") else 0, str(p.get("method") or "")[:20],
+                       str(p.get("detail") or "")[:500]))
+        if USE_PG:
+            # الإدخال بمعرّفات صريحة — يجب إعادة ضبط العدّاد التسلسلي بعدها
+            for t in ("companies", "audit_log", "push_log"):
+                c.execute("SELECT setval(pg_get_serial_sequence(%s, 'id'), "
+                          "COALESCE((SELECT MAX(id) FROM " + t + "), 1))", (t,))
+        c.commit()
+    return len(cos)
+
+
 # ═══════════════ الجلسة والوسيط ═══════════════
 
 def _cookie_opts(request):
@@ -695,12 +962,14 @@ def current_user(request):
 
 @web.middleware
 async def auth_mw(request, handler):
-    if request.path == "/companies":            # v219: نهاية بلا شرطة مائلة
+    if request.path == "/companies":            # نهاية بلا شرطة مائلة
         raise web.HTTPFound("/companies/")
     path = request.path
-    # v219: اللوحة مدمجة داخل بوت الشركة على /companies — طبع البادئة قبل كل الفحوصات
+    # اللوحة تعمل على الجذر وتحت البادئة /companies — طبع البادئة قبل كل الفحوصات
     if path.startswith("/companies"):
         path = path[len("/companies"):] or "/"
+    if len(path) > 1 and path.endswith("/"):    # خ3: توحيد الشرطة المائلة النهائية
+        path = path.rstrip("/") or "/"
     public = path in ("/login", "/setup", "/health") or \
              path.startswith("/api/login") or path.startswith("/api/setup")
     if public:
@@ -931,28 +1200,59 @@ async def h_audit(request):
     return jr({"ok": True, "audit": audit_list(80)})
 
 
+async def h_backup(request):
+    d = backup_dump()
+    fname = "panel_backup_" + _now_iso().replace(":", "").replace("-", "") + ".json"
+    return web.Response(body=json.dumps(d, ensure_ascii=False, indent=1).encode("utf-8"),
+                        content_type="application/json", charset="utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="' + fname + '"',
+                                 "Cache-Control": "no-store"})
+
+
+async def h_restore(request):
+    d = await read_json(request)
+    try:
+        n = backup_restore(d)
+    except ValueError as e:
+        return jerr(str(e), 400)
+    except Exception as e:
+        return jerr("فشل الاستعادة — الملف غير متوافق: " + str(e)[:160], 400)
+    audit("restore", None, "استُعيدت نسخة احتياطية — " + str(n) + " شركة",
+          request.remote or "")
+    return jr({"ok": True, "companies": n})
+
+
 def build_app():
     app = web.Application(middlewares=[auth_mw], client_max_size=2 * 1024 * 1024)
-    app.router.add_get("/health", h_health)
-    app.router.add_get("/login", h_login)
-    app.router.add_post("/api/login", h_api_login)
-    app.router.add_get("/setup", h_setup)
-    app.router.add_post("/api/setup", h_api_setup)
-    app.router.add_get("/", h_dashboard)
-    app.router.add_get("/api/me", h_api_me)
-    app.router.add_post("/api/logout", h_api_logout)
-    app.router.add_get("/api/overview", h_overview)
-    app.router.add_get("/api/companies", h_companies)
-    app.router.add_post("/api/companies", h_company_add)
-    app.router.add_get("/api/companies/{cid}", h_company_get)
-    app.router.add_post("/api/companies/{cid}", h_company_edit)
-    app.router.add_delete("/api/companies/{cid}", h_company_delete)
-    app.router.add_post("/api/companies/{cid}/regen-key", h_key_regen)
-    app.router.add_post("/api/companies/{cid}/features", h_features_save)
-    app.router.add_post("/api/companies/{cid}/subscription", h_subscription_save)
-    app.router.add_post("/api/companies/{cid}/push", h_push)
-    app.router.add_post("/api/companies/{cid}/test", h_test)
-    app.router.add_get("/api/audit", h_audit)
+    # خ3: كل مسار يُسجَّل مرتين — على الجذر (النشر المستقل على Render) وتحت
+    # البادئة /companies (الرابط المستخدم في تطبيق المخزون والدمج داخل بوت
+    # الشركة). سابقاً كانت المسارات على الجذر فقط فكان /companies/ يعطي 404.
+    def _route(method, path, h):
+        app.router.add_route(method, path, h)
+        if not path.startswith("/companies"):
+            app.router.add_route(method, "/companies" + path, h)
+    _route("GET", "/health", h_health)
+    _route("GET", "/login", h_login)
+    _route("POST", "/api/login", h_api_login)
+    _route("GET", "/setup", h_setup)
+    _route("POST", "/api/setup", h_api_setup)
+    _route("GET", "/", h_dashboard)            # يُسجّل أيضاً /companies/
+    _route("GET", "/api/me", h_api_me)
+    _route("POST", "/api/logout", h_api_logout)
+    _route("GET", "/api/overview", h_overview)
+    _route("GET", "/api/companies", h_companies)
+    _route("POST", "/api/companies", h_company_add)
+    _route("GET", "/api/companies/{cid}", h_company_get)
+    _route("POST", "/api/companies/{cid}", h_company_edit)
+    _route("DELETE", "/api/companies/{cid}", h_company_delete)
+    _route("POST", "/api/companies/{cid}/regen-key", h_key_regen)
+    _route("POST", "/api/companies/{cid}/features", h_features_save)
+    _route("POST", "/api/companies/{cid}/subscription", h_subscription_save)
+    _route("POST", "/api/companies/{cid}/push", h_push)
+    _route("POST", "/api/companies/{cid}/test", h_test)
+    _route("GET", "/api/audit", h_audit)
+    _route("GET", "/api/backup", h_backup)
+    _route("POST", "/api/restore", h_restore)
     return app
 
 
@@ -1225,7 +1525,8 @@ var ACTION = { company_create:"إضافة شركة", company_edit:"تعديل ش
   company_delete:"حذف شركة", features_save:"حفظ الصلاحيات",
   subscription_save:"حفظ الاشتراك", push_ok:"دفع ناجح", push_fail:"فشل دفع",
   connection_test:"فحص اتصال", key_regen:"إعادة توليد المفتاح",
-  login_ok:"دخول المالك", login_fail:"محاولة دخول فاشلة", logout:"خروج", setup:"تأسيس اللوحة" };
+  login_ok:"دخول المالك", login_fail:"محاولة دخول فاشلة", logout:"خروج",
+  setup:"تأسيس اللوحة", restore:"استعادة نسخة احتياطية" };
 function actionLabel(a){ return ACTION[a] || a; }
 function subBadge(s){
   if (!s || !s.plan) return '<span class="badge bg-gray">بلا اشتراك</span>';
@@ -1604,8 +1905,29 @@ async function loadAudit(){
   d.audit.forEach(function(a){
     h += '<tr><td>' + esc(fmtTs(a.ts)) + '</td><td><b>' + esc(actionLabel(a.action)) + '</b></td><td>' + (a.company_id ? "#" + a.company_id : "—") + '</td><td class="wrap">' + esc(a.details) + '</td><td dir="ltr">' + esc(a.ip || "—") + '</td></tr>';
   });
-  h += '</tbody></table></div></div>';
+  h += '</tbody></table></div></div>'
+    + '<div class="sec"><h3>💾 نسخة احتياطية من بيانات اللوحة</h3>'
+    + '<div class="note">نزّل نسخة JSON بكل الشركات والصلاحيات والاشتراكات والسجلات واحتفظ بها — '
+    + 'تُستعاد في أي وقت أو على أي خادم أو قاعدة جديدة بزر «استعادة». '
+    + 'مفيدة عند تغيير قاعدة اللوحة (PANEL_DB_URL) أو قبل أي تعديل كبير.</div>'
+    + '<div class="btnrow"><button class="btn" id="btnBkDl">⬇️ تنزيل النسخة الاحتياطية</button>'
+    + '<button class="btn ghost" id="btnBkUp">⬆️ استعادة من ملف</button>'
+    + '<input type="file" id="bkFile" accept=".json,application/json" style="display:none"></div></div>';
   main.innerHTML = h;
+  $("#btnBkDl").addEventListener("click", function(){ location.href = _papi("/api/backup"); });
+  $("#btnBkUp").addEventListener("click", function(){ $("#bkFile").click(); });
+  $("#bkFile").addEventListener("change", async function(){
+    var f = $("#bkFile").files[0];
+    if (!f) return;
+    if (!confirm("الاستعادة تستبدل كل بيانات اللوحة الحالية بمحتوى الملف — متابعة؟")) return;
+    try {
+      var txt = await f.text();
+      var r = await api("/api/restore", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: txt });
+      toast("استُعيدت النسخة — " + r.companies + " شركة ✅");
+      loadAudit();
+    } catch(e) { toast(e.message, false); }
+  });
 }
 
 /* ── التوجيه ── */
@@ -1644,7 +1966,14 @@ document.addEventListener("DOMContentLoaded", async function(){
 
 def main():
     print("═══ لوحة تحكم الشركات — " + PANEL_VERSION + " ═══")
-    print("قاعدة اللوحة:", DB_PATH)
+    if USE_PG:
+        print("التخزين: Postgres خارجي دائم (PANEL_DB_URL) — البيانات لا تُمسح بالنشر أو السبات.")
+    else:
+        print("التخزين: SQLite محلي:", DB_PATH)
+        if os.environ.get("RENDER"):
+            log.warning("⚠️ على Render القرص مؤقت: بيانات SQLite تُمسح عند كل نشر أو سبات للخدمة. "
+                        "أضف متغير البيئة PANEL_DB_URL (رابط Postgres مجاني مثل Neon أو Supabase) "
+                        "ليصبح تخزين اللوحة دائماً — الخطوات في README.md.")
     init_db()
     print("الوضع الأول:", "setup" if not admin_exists() else "login")
     app = build_app()
