@@ -1,10 +1,18 @@
 # ═══ Render Blueprint — لوحة تحكم الشركات (خاص بالمالك فقط) ═══
-# dashboard.render.com ← New + ← Blueprint ← اختر المستودع ← Apply
+# dashboard.render.com ← New + ← Blueprint ← اختر المستودع leroi-control-panel ← Apply
+# عند التطبيق املأ ADMIN_PASSWORD (كلمة مرور قوية 8+ أحرف) ثم Apply.
+#
+# ⚠️ تم تغيير الخطة إلى free لتشغيل أول تجربة بدون بطاقة دفع:
+#   - الخدمة تسبت بعد 15 دقيقة بلا استخدام (أول طلب يستغرق ~50 ثانية للاستيقاظ).
+#   - قرص الخطة المجانية مؤقت: بيانات اللوحة (الشركات والاشتراكات) تُعاد من
+#     الصفر عند كل نشر جديد.
+#   - عند بدء البيع الفعلي: أعد plan إلى starter + أضف Render Disk واعمل
+#     PANEL_DB=/data/panel_data.db — وتفاصيل ذلك في README.md.
 services:
   - type: web
     name: companies-control-panel
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python control_panel.py
     healthCheckPath: /health
@@ -13,6 +21,6 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       # اختياري: مسار قاعدة اللوحة (افتراضي panel_data.db بجانب الملف)
-      # انظر ملاحظة القرص الدائم في README قبل الإطلاق
+      # على الخطة المجانية اتركه فارغاً — البيانات مؤقتة حتى ترقية الخطة
       - key: PANEL_DB
         sync: false
