@@ -1,0 +1,18 @@
+# بيانات اللوحة المحلية — لا تُرفع أبداً
+panel_data.db
+panel_data.db-journal
+*.db
+*.sqlite*
+.env
+.env.*
+
+# بايثون
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# أنظمة
+.DS_Store
+Thumbs.db
+*.log

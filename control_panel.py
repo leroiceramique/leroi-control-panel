@@ -1,0 +1,1656 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""═══════════════════════════════════════════════════════════════════
+لوحة تحكم الشركات — الإصدار P1 (ختم 1)
+تطبيق مستقل واحد الملف يديره المالك:
+  • الشركات (تطبيقات فرعية): كل شركة = تطبيق خاص بعمالها، بمفتاح تكامل
+    ورابط خدمة ورابط قاعدة بيانات اختياري.
+  • صلاحيات ميزات تطبيق المخزون لكل شركة: تشغيل/إطفاء كل ميزة + حدود
+    رقمية (أقصى عمال، أقصى منتجات) — وتُدفع فعلياً إلى تطبيق الشركة.
+  • الاشتراكات: خطة (تجريبي/شهري/سنوي/دائم) + السعر + التواريخ + الأيام
+    المتبقية + حالة حية (سارية / تنتهي قريباً / منتهية) — ونسخة الاشتراك
+    تُدفع مع الإعدادات ليُطفئ التطبيق الميزات المدفوعة عند الانتهاء.
+  • الدفع الفعلي (لا شكلي): POST إلى بوابة التكامل في خدمة الشركة
+    (X-Integration-Key) أو — كاحتياط — كتابة مباشرة في قاعدة الشركة
+    (app_settings عبر psycopg2). كل دفع يُسجَّل بنتيجته الحقيقية.
+  • فحص حي: اختبار خدمة الشركة + قاعدتها وعرض النتيجة كما هي.
+  • سجل نشاط كامل + محاولات دخول محمية بقفل مؤقت.
+الأمان: كلمة مرور المالك PBKDF2-HMAC-SHA256 (200k)، جلسات موقّعة
+HMAC في كوكي HttpOnly، رأس X-Requested-With على كل تعديل.
+التشغيل: PORT=8080 ADMIN_PASSWORD=... python control_panel.py
+═══════════════════════════════════════════════════════════════════"""
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import sqlite3
+import sys
+import time
+from datetime import date, datetime, timedelta, timezone
+
+from aiohttp import web, ClientSession, ClientTimeout
+
+try:
+    import psycopg2
+except Exception:  # الدفع المباشر اختياري — بدون المكتبة تبقى بوابة HTTP
+    psycopg2 = None
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("PANEL_DB") or os.path.join(APP_DIR, "panel_data.db")
+PORT = int(os.environ.get("PORT", "8080"))
+ADMIN_PASSWORD_ENV = os.environ.get("ADMIN_PASSWORD", "").strip()
+SESSION_DAYS = 14
+PBKDF2_ITERS = 200_000
+PANEL_VERSION = "P2 (ختم 2 — جاهزة للدمج داخل بوت الشركة)"
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s [PANEL] %(levelname)s %(message)s")
+log = logging.getLogger("panel")
+
+# ── كتالوج ميزات تطبيق المخزون (افتراضي لكل شركة جديدة) ──
+# kind: bool = مفتاح تشغيل/إطفاء، limit = حد رقمي يفرضه تطبيق الشركة
+DEFAULT_FEATURES = [
+    ("inventory_read",  "عرض المخزون",            "رؤية المنتجات والكميات",              "bool",  True),
+    ("inventory_write", "تسجيل دخول/خروج المخزون", "إضافة وتعديل حركة المنتجات",         "bool",  True),
+    ("orders",          "إدارة الطلبات",           "إنشاء ومتابعة الطلبات",               "bool",  True),
+    ("readings",        "آخر القراءات",            "سجل عمليات القراءة",                  "bool",  True),
+    ("movement",        "حركة المخزون",            "الحركة الزمنية للمخزون",              "bool",  True),
+    ("reports",         "التقارير",                "تقارير الأداء والإحصائيات",           "bool",  True),
+    ("excel_export",    "تصدير Excel",             "تنزيل البيانات بصيغة Excel",          "bool",  True),
+    ("photo_upload",    "رفع الصور",               "صور المنتجات ومستندات الحركة",        "bool",  True),
+    ("alerts_pulse",    "نبض المخزون",             "تنبيهات النقص والحد الأدنى",          "bool",  True),
+    ("google_login",    "الدخول بجوجل",            "تسجيل دخول العمال بحساب جوجل",        "bool",  False),
+    ("workers_mgmt",    "إدارة العمال",            "إضافة العمال وصلاحياتهم",             "bool",  True),
+    ("max_workers",     "أقصى عدد للعمال",         "حد العمال المسموح في تطبيق الشركة",   "limit", 10),
+    ("max_products",    "أقصى عدد للمنتجات",       "حد المنتجات المسموح في المخزون",      "limit", 500),
+]
+FEATURE_CATALOG = {k: {"label": lb, "desc": ds, "kind": kd, "default": dv}
+                   for k, lb, ds, kd, dv in DEFAULT_FEATURES}
+LIMIT_MIN, LIMIT_MAX = 1, 1_000_000
+
+# ── خطط الاشتراك: (الاسم، مدة افتراضية بالأيام أو None للدائم) ──
+PLANS = {
+    "trial":     ("تجريبي", 14),
+    "monthly":   ("شهري", 30),
+    "yearly":    ("سنوي", 365),
+    "permanent": ("دائم", None),
+}
+
+# ═══════════════ طبقة SQLite ═══════════════
+
+def _conn():
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
+
+
+def _secret():
+    with _conn() as c:
+        r = c.execute("SELECT value FROM meta WHERE key='session_secret'").fetchone()
+        if r:
+            return r["value"]
+        s = secrets.token_hex(48)
+        c.execute("INSERT INTO meta (key, value) VALUES ('session_secret', ?)", (s,))
+        c.commit()
+        return s
+
+
+def init_db():
+    with _conn() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS admin_user (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            username TEXT NOT NULL,
+            pw_salt TEXT NOT NULL,
+            pw_hash TEXT NOT NULL,
+            iterations INTEGER NOT NULL,
+            created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sessions (
+            token TEXT PRIMARY KEY,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS companies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            contact TEXT DEFAULT '',
+            service_url TEXT DEFAULT '',
+            db_url TEXT DEFAULT '',
+            integration_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS company_features (
+            company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (company_id, key));
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            company_id INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
+            plan TEXT NOT NULL,
+            price REAL DEFAULT 0,
+            start_date TEXT DEFAULT '',
+            end_date TEXT DEFAULT '',
+            note TEXT DEFAULT '',
+            updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            action TEXT NOT NULL,
+            company_id INTEGER,
+            details TEXT DEFAULT '',
+            ip TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS push_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            company_id INTEGER,
+            ok INTEGER NOT NULL,
+            method TEXT DEFAULT '',
+            detail TEXT DEFAULT '');
+        """)
+        c.execute("DELETE FROM sessions WHERE expires_at < ?", (_now_iso(),))
+        c.commit()
+    if ADMIN_PASSWORD_ENV and not admin_exists():
+        admin_create("owner", ADMIN_PASSWORD_ENV)
+        log.info("أُنشئ المالك من ADMIN_PASSWORD تلقائياً")
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _today():
+    return date.today()
+
+
+# ═══════════════ المصادقة ═══════════════
+
+def _hash_pw(pw, salt, iters):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"),
+                               bytes.fromhex(salt), iters).hex()
+
+
+def admin_exists():
+    with _conn() as c:
+        return c.execute("SELECT 1 FROM admin_user WHERE id=1").fetchone() is not None
+
+
+def admin_create(username, pw):
+    salt = secrets.token_hex(16)
+    h = _hash_pw(pw, salt, PBKDF2_ITERS)
+    with _conn() as c:
+        c.execute("INSERT INTO admin_user (id, username, pw_salt, pw_hash, iterations, created_at) "
+                  "VALUES (1, ?, ?, ?, ?, ?)", (username, salt, h, PBKDF2_ITERS, _now_iso()))
+        c.commit()
+
+
+def admin_verify(pw):
+    with _conn() as c:
+        r = c.execute("SELECT * FROM admin_user WHERE id=1").fetchone()
+    if not r:
+        return None
+    if hmac.compare_digest(_hash_pw(pw, r["pw_salt"], r["iterations"]), r["pw_hash"]):
+        return r["username"]
+    return None
+
+
+def _sign(s):
+    return hmac.new(_secret().encode(), s.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def session_create():
+    token = secrets.token_urlsafe(32)
+    exp = (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with _conn() as c:
+        c.execute("INSERT INTO sessions (token, expires_at, created_at) VALUES (?, ?, ?)",
+                  (token, exp, _now_iso()))
+        c.commit()
+    return token + "." + _sign(token)
+
+
+def session_valid(cookie_val):
+    if not cookie_val or "." not in cookie_val:
+        return None
+    token = cookie_val.rsplit(".", 1)[0]
+    if not hmac.compare_digest(_sign(token), cookie_val.rsplit(".", 1)[1]):
+        return None
+    with _conn() as c:
+        r = c.execute("SELECT 1 FROM sessions WHERE token=? AND expires_at > ?",
+                      (token, _now_iso())).fetchone()
+    return bool(r)
+
+
+def session_destroy(cookie_val):
+    if not cookie_val or "." not in cookie_val:
+        return
+    token = cookie_val.rsplit(".", 1)[0]
+    with _conn() as c:
+        c.execute("DELETE FROM sessions WHERE token=?", (token,))
+        c.commit()
+
+
+# قفل بسيط ضد التخمين: 5 فشل لكل IP → 10 دقائق
+_login_fails = {}
+
+
+def _locked(ip):
+    f = _login_fails.get(ip)
+    return bool(f and f[1] > time.time() and f[0] >= 5)
+
+
+def _fail(ip):
+    f = _login_fails.get(ip) or [0, 0.0]
+    f[0] += 1
+    f[1] = time.time() + 600 if f[0] >= 5 else 0.0
+    _login_fails[ip] = f
+
+
+def _clear(ip):
+    _login_fails.pop(ip, None)
+
+
+# ═══════════════ منطق الشركات والميزات والاشتراكات ═══════════════
+
+def companies_list():
+    with _conn() as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM companies ORDER BY id").fetchall()]
+    for co in rows:
+        co["subscription"] = sub_view(sub_get(co["id"]))
+        co["last_push"] = last_push(co["id"])
+    return rows
+
+
+def company_get(cid):
+    with _conn() as c:
+        r = c.execute("SELECT * FROM companies WHERE id=?", (cid,)).fetchone()
+    if not r:
+        return None
+    co = dict(r)
+    co["subscription"] = sub_view(sub_get(cid))
+    co["last_push"] = last_push(cid)
+    return co
+
+
+def company_create(data):
+    name = str(data.get("name") or "").strip()
+    if not name:
+        return (None, "اسم الشركة مطلوب.")
+    if len(name) > 80:
+        return (None, "الاسم طويل — 80 حرفاً كحد أقصى.")
+    contact = str(data.get("contact") or "").strip()[:120]
+    service_url = _clean_url(data.get("service_url"), ("http://", "https://"))
+    db_url = _clean_url(data.get("db_url"), ("postgres://", "postgresql://"))
+    if data.get("service_url") and not service_url:
+        return (None, "رابط الخدمة يجب أن يبدأ بـ http:// أو https://")
+    if data.get("db_url") and not db_url:
+        return (None, "رابط القاعدة يجب أن يبدأ بـ postgres:// أو postgresql://")
+    if db_url and psycopg2 is None:
+        return (None, "مكتبة psycopg2 غير مثبتة على هذا الخادم — احذف رابط القاعدة أو ثبّتها.")
+    key = secrets.token_urlsafe(24)
+    with _conn() as c:
+        cur = c.execute("INSERT INTO companies (name, contact, service_url, db_url, "
+                        "integration_key, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (name, contact, service_url, db_url, key,
+                         str(data.get("notes") or "").strip()[:300], _now_iso()))
+        cid = cur.lastrowid
+        c.commit()
+    return (company_get(cid), None)
+
+
+def company_edit(cid, data):
+    co = company_get(cid)
+    if not co:
+        return (None, "الشركة غير موجودة.")
+    name = str(data.get("name") if data.get("name") is not None
+               else co["name"]).strip()[:80] or co["name"]
+    contact = str(data.get("contact") if data.get("contact") is not None
+                  else co["contact"]).strip()[:120]
+
+    def _pick(field, current, prefixes, err_msg):
+        """تعديل جزئي: الحقل الغائب يبقى كما هو، والفارغ يمحو صريحاً."""
+        if field not in data:
+            return (current, None)
+        v = str(data.get(field) or "").strip()
+        if not v:
+            return ("", None)
+        v = _clean_url(v, prefixes)
+        if not v:
+            return (None, err_msg)
+        return (v, None)
+
+    service_url, e1 = _pick("service_url", co["service_url"] or "",
+                            ("http://", "https://"),
+                            "رابط الخدمة يجب أن يبدأ بـ http:// أو https://")
+    if e1:
+        return (None, e1)
+    db_url, e2 = _pick("db_url", co["db_url"] or "",
+                       ("postgres://", "postgresql://"),
+                       "رابط القاعدة يجب أن يبدأ بـ postgres:// أو postgresql://")
+    if e2:
+        return (None, e2)
+    if db_url and psycopg2 is None:
+        return (None, "مكتبة psycopg2 غير مثبتة — احذف رابط القاعدة أو ثبّتها.")
+    status = data.get("status") if data.get("status") in ("active", "paused") else co["status"]
+    notes = str(data.get("notes") if data.get("notes") is not None
+                else co["notes"]).strip()[:300]
+    with _conn() as c:
+        c.execute("UPDATE companies SET name=?, contact=?, service_url=?, db_url=?, "
+                  "status=?, notes=? WHERE id=?",
+                  (name, contact, service_url, db_url, status, notes, cid))
+        c.commit()
+    return (company_get(cid), None)
+
+
+def company_delete(cid):
+    with _conn() as c:
+        r = c.execute("SELECT name FROM companies WHERE id=?", (cid,)).fetchone()
+        if not r:
+            return (False, "الشركة غير موجودة.")
+        c.execute("DELETE FROM companies WHERE id=?", (cid,))
+        c.commit()
+    return (True, None)
+
+
+def key_regen(cid):
+    new = secrets.token_urlsafe(24)
+    with _conn() as c:
+        c.execute("UPDATE companies SET integration_key=? WHERE id=?", (new, cid))
+        c.commit()
+    return new
+
+
+def _clean_url(v, prefixes):
+    v = str(v or "").strip()
+    if not v:
+        return ""
+    return v if v.startswith(prefixes) else ""
+
+
+def features_effective(cid):
+    """الخريطة الفعالة = كتالوج الافتراضي مغطى بتجاوزات الشركة."""
+    eff = {k: dict(v) for k, v in FEATURE_CATALOG.items()}
+    with _conn() as c:
+        for r in c.execute("SELECT key, value FROM company_features WHERE company_id=?",
+                           (cid,)).fetchall():
+            if r["key"] in eff:
+                try:
+                    eff[r["key"]]["value"] = json.loads(r["value"])
+                except Exception:
+                    pass
+    for k, v in eff.items():
+        v["key"] = k
+        v.setdefault("value", v.pop("default"))
+    return eff
+
+
+def features_save(cid, incoming):
+    co = company_get(cid)
+    if not co:
+        return (None, "الشركة غير موجودة.")
+    inc = incoming.get("features") if isinstance(incoming.get("features"), dict) else {}
+    saved = []
+    for k, v in inc.items():
+        if k not in FEATURE_CATALOG:
+            return (None, "ميزة غير معروفة: " + str(k))
+        kind = FEATURE_CATALOG[k]["kind"]
+        if kind == "bool":
+            val = bool(v)
+        else:
+            try:
+                val = int(v)
+            except (TypeError, ValueError):
+                return (None, "قيمة الحد «" + FEATURE_CATALOG[k]["label"] + "» يجب أن تكون رقماً.")
+            if not (LIMIT_MIN <= val <= LIMIT_MAX):
+                return (None, "الحد «" + FEATURE_CATALOG[k]["label"] + "» خارج النطاق ("
+                        + str(LIMIT_MIN) + " إلى " + str(LIMIT_MAX) + ").")
+        saved.append((k, json.dumps(val, ensure_ascii=False)))
+    with _conn() as c:
+        for k, jv in saved:
+            c.execute("INSERT INTO company_features (company_id, key, value) VALUES (?, ?, ?) "
+                      "ON CONFLICT (company_id, key) DO UPDATE SET value=excluded.value",
+                      (cid, k, jv))
+        c.commit()
+    return (features_effective(cid), None)
+
+
+def sub_get(cid):
+    with _conn() as c:
+        r = c.execute("SELECT * FROM subscriptions WHERE company_id=?", (cid,)).fetchone()
+    return dict(r) if r else None
+
+
+def sub_save(cid, data):
+    co = company_get(cid)
+    if not co:
+        return (None, "الشركة غير موجودة.")
+    plan = str(data.get("plan") or "").strip()
+    if plan not in PLANS:
+        return (None, "خطة غير معروفة — الخيارات: تجريبي، شهري، سنوي، دائم.")
+    try:
+        price = round(float(data.get("price") or 0), 2)
+    except (TypeError, ValueError):
+        return (None, "السعر يجب أن يكون رقماً.")
+    if price < 0:
+        return (None, "السعر لا يكون سالباً.")
+    start = _clean_date(data.get("start_date"))
+    end = _clean_date(data.get("end_date"))
+    if plan == "permanent":
+        end = ""
+    elif not end:
+        return (None, "حدد تاريخ انتهاء الاشتراك (أو اختر خطة «دائم»).")
+    if plan != "permanent" and start and end and end < start:
+        return (None, "تاريخ الانتهاء قبل تاريخ البدء.")
+    with _conn() as c:
+        c.execute("INSERT INTO subscriptions (company_id, plan, price, start_date, end_date, "
+                  "note, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                  "ON CONFLICT (company_id) DO UPDATE SET plan=excluded.plan, "
+                  "price=excluded.price, start_date=excluded.start_date, "
+                  "end_date=excluded.end_date, note=excluded.note, updated_at=excluded.updated_at",
+                  (cid, plan, price, start, end, str(data.get("note") or "").strip()[:200],
+                   _now_iso()))
+        c.commit()
+    return (sub_view(sub_get(cid)), None)
+
+
+def _clean_date(v):
+    v = str(v or "").strip()
+    try:
+        return date.fromisoformat(v).isoformat()
+    except ValueError:
+        return ""
+
+
+def sub_view(sub):
+    """الحالة الحية تُحسب عند كل قراءة — لا حاجة لمهام مجدولة."""
+    if not sub or not sub.get("plan"):
+        return {"plan": None, "label": "بلا اشتراك", "status": "none",
+                "status_label": "لم تُحدد خطة", "days": None, "price": 0,
+                "start_date": "", "end_date": "", "note": ""}
+    label = PLANS.get(sub["plan"], (sub["plan"],))[0]
+    price = sub.get("price") or 0
+    start, end = sub.get("start_date") or "", sub.get("end_date") or ""
+    if sub["plan"] == "permanent":
+        return {"plan": sub["plan"], "label": label, "status": "active",
+                "status_label": "دائم — سارية", "days": None, "price": price,
+                "start_date": start, "end_date": "", "note": sub.get("note") or ""}
+    days = None
+    if end:
+        try:
+            days = (date.fromisoformat(end) - _today()).days
+        except ValueError:
+            days = None
+    if days is None:
+        status, sl = "active", "سارية"
+    elif days < 0:
+        status, sl = "expired", "منتهية"
+    elif days <= 14:
+        status, sl = "expiring", "تنتهي قريباً"
+    else:
+        status, sl = "active", "سارية"
+    return {"plan": sub["plan"], "label": label, "status": status,
+            "status_label": sl, "days": days, "price": price,
+            "start_date": start, "end_date": end, "note": sub.get("note") or ""}
+
+
+def build_payload(co):
+    """حمولة الدفع: صلاحيات الشركة + نسخة اشتراكها — التطبيق يطبّقها حرفياً."""
+    eff = features_effective(co["id"])
+    feats = {k: (v["value"] if v["kind"] == "bool" else int(v["value"]))
+             for k, v in eff.items()}
+    return {"version": PANEL_VERSION, "pushed_at": _now_iso(),
+            "features": feats,
+            "subscription": {k: co["subscription"][k] for k in
+                             ("plan", "label", "status", "status_label", "days",
+                              "price", "end_date")}}
+
+
+# ═══════════════ الدفع الفعلي + الفحص الحي ═══════════════
+
+def _db_push_sync(db_url, key, payload):
+    """كتابة مباشرة في قاعدة الشركة (جدول app_settings) — يُنفذ في ThreadPool."""
+    if psycopg2 is None:
+        raise RuntimeError("مكتبة psycopg2 غير مثبتة.")
+    conn = psycopg2.connect(db_url, connect_timeout=10)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("CREATE TABLE IF NOT EXISTS app_settings ("
+                        "key TEXT PRIMARY KEY, value TEXT)")
+            cur.execute("INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        ("integration_config", json.dumps(payload, ensure_ascii=False)))
+            cur.execute("INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        ("app_integration_key", key))
+        conn.commit()
+        return "كُتبت الإعدادات في app_settings داخل قاعدة الشركة"
+    finally:
+        conn.close()
+
+
+def _db_test_sync(db_url):
+    if psycopg2 is None:
+        raise RuntimeError("مكتبة psycopg2 غير مثبتة.")
+    conn = psycopg2.connect(db_url, connect_timeout=10)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        return "اتصال القاعدة ناجح (SELECT 1)"
+    finally:
+        conn.close()
+
+
+async def push_company(co, ip):
+    """دفع الإعدادات: بوابة التكامل HTTP أولاً، وإن فشلت/غابت → قاعدة الشركة.
+    النتيجة الحقيقية تُسجل في push_log وaudit_log ولا تُجمَّل أبداً."""
+    payload = build_payload(co)
+    results, sent = [], False
+    loop = asyncio.get_event_loop()
+    url = (co.get("service_url") or "").strip()
+    if url:
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=15)) as s:
+                async with s.post(url.rstrip("/") + "/api/integration/config",
+                                  json=payload,
+                                  headers={"X-Integration-Key": co["integration_key"]}) as r:
+                    body = (await r.text())[:200]
+                    if r.status == 200:
+                        sent = True
+                        results.append(("http", "قبِلت بوابة الشركة الإعدادات — " + body))
+                    else:
+                        results.append(("http", "HTTP " + str(r.status) + ": " + body))
+        except Exception as e:
+            results.append(("http", "تعذر الوصول للخدمة: " + str(e)[:160]))
+    if not sent and (co.get("db_url") or "").strip():
+        try:
+            msg = await loop.run_in_executor(
+                None, _db_push_sync, co["db_url"].strip(), co["integration_key"], payload)
+            sent = True
+            results.append(("db", msg))
+        except Exception as e:
+            results.append(("db", "فشل الدفع المباشر للقاعدة: " + str(e)[:160]))
+    ok = sent
+    method = results[-1][0] if results else "none"
+    detail = " | ".join(m for _, m in results) if results else "لا رابط خدمة ولا رابط قاعدة — أضف أحدهما أولاً."
+    with _conn() as c:
+        c.execute("INSERT INTO push_log (ts, company_id, ok, method, detail) VALUES (?,?,?,?,?)",
+                  (_now_iso(), co["id"], 1 if ok else 0, method, detail[:500]))
+        c.commit()
+    audit("push_ok" if ok else "push_fail", co["id"], detail[:200], ip)
+    return {"ok": ok, "method": method, "detail": detail, "payload": payload}
+
+
+async def test_company(co):
+    """فحص حي صادق: الخدمة إن وُجدت والقاعدة إن وُجدت — النتيجة كما هي."""
+    loop = asyncio.get_event_loop()
+    out = {"service": None, "db": None}
+    url = (co.get("service_url") or "").strip()
+    if url:
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=12)) as s:
+                async with s.get(url.rstrip("/") + "/health") as r:
+                    if r.status < 500:
+                        out["service"] = {"ok": True, "detail": "الخدمة تستجيب (HTTP " + str(r.status) + ")"}
+                    else:
+                        out["service"] = {"ok": False, "detail": "الخدمة تستجيب بخطأ HTTP " + str(r.status)}
+        except Exception:
+            try:
+                async with ClientSession(timeout=ClientTimeout(total=12)) as s:
+                    async with s.get(url) as r:
+                        out["service"] = {"ok": r.status < 500,
+                                          "detail": "الجذر يستجيب (HTTP " + str(r.status) + ") — نقطة /health غير موجودة"}
+            except Exception as e:
+                out["service"] = {"ok": False, "detail": "تعذر الوصول: " + str(e)[:140]}
+    else:
+        out["service"] = {"ok": None, "detail": "لا رابط خدمة محفوظ"}
+    dbu = (co.get("db_url") or "").strip()
+    if dbu:
+        try:
+            msg = await loop.run_in_executor(None, _db_test_sync, dbu)
+            out["db"] = {"ok": True, "detail": msg}
+        except Exception as e:
+            out["db"] = {"ok": False, "detail": "فشل الاتصال: " + str(e)[:140]}
+    else:
+        out["db"] = {"ok": None, "detail": "لا رابط قاعدة محفوظ (اختياري)"}
+    audit("connection_test", co["id"], json.dumps({k: v["ok"] for k, v in out.items()},
+                                                  ensure_ascii=False), "")
+    return out
+
+
+def last_push(cid):
+    with _conn() as c:
+        r = c.execute("SELECT * FROM push_log WHERE company_id=? ORDER BY id DESC LIMIT 1",
+                      (cid,)).fetchone()
+    return dict(r) if r else None
+
+
+def audit(action, company_id=None, details="", ip=""):
+    with _conn() as c:
+        c.execute("INSERT INTO audit_log (ts, action, company_id, details, ip) VALUES (?,?,?,?,?)",
+                  (_now_iso(), str(action)[:60], company_id, str(details)[:500], str(ip)[:64]))
+        c.commit()
+
+
+def audit_list(limit=60, cid=None):
+    with _conn() as c:
+        if cid:
+            rows = c.execute("SELECT * FROM audit_log WHERE company_id=? ORDER BY id DESC LIMIT ?",
+                             (cid, limit)).fetchall()
+        else:
+            rows = c.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
+                             (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def pushes_list(limit=12):
+    with _conn() as c:
+        rows = c.execute("""SELECT p.*, co.name AS company_name FROM push_log p
+                            LEFT JOIN companies co ON co.id = p.company_id
+                            ORDER BY p.id DESC LIMIT ?""", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def overview():
+    cos = companies_list()
+    subs = [co["subscription"]["status"] for co in cos]
+    return {
+        "companies": len(cos),
+        "active": sum(1 for s in subs if s == "active"),
+        "expiring": sum(1 for s in subs if s == "expiring"),
+        "expired": sum(1 for s in subs if s == "expired"),
+        "no_sub": sum(1 for s in subs if s == "none"),
+        "expiring_list": [
+            {"id": co["id"], "name": co["name"],
+             "days": co["subscription"]["days"],
+             "end_date": co["subscription"]["end_date"]}
+            for co in cos if co["subscription"]["status"] == "expiring"],
+        "expired_list": [
+            {"id": co["id"], "name": co["name"],
+             "end_date": co["subscription"]["end_date"]}
+            for co in cos if co["subscription"]["status"] == "expired"],
+        "recent_pushes": pushes_list(8),
+    }
+
+
+# ═══════════════ الجلسة والوسيط ═══════════════
+
+def _cookie_opts(request):
+    proto = request.headers.get("X-Forwarded-Proto", "")
+    return {"httponly": True, "samesite": "Lax", "secure": proto == "https",
+            "max_age": SESSION_DAYS * 86400, "path": "/"}
+
+
+def current_user(request):
+    if session_valid(request.cookies.get("panel_session", "")):
+        with _conn() as c:
+            r = c.execute("SELECT username FROM admin_user WHERE id=1").fetchone()
+        return r["username"] if r else None
+    return None
+
+
+@web.middleware
+async def auth_mw(request, handler):
+    if request.path == "/companies":            # v219: نهاية بلا شرطة مائلة
+        raise web.HTTPFound("/companies/")
+    path = request.path
+    # v219: اللوحة مدمجة داخل بوت الشركة على /companies — طبع البادئة قبل كل الفحوصات
+    if path.startswith("/companies"):
+        path = path[len("/companies"):] or "/"
+    public = path in ("/login", "/setup", "/health") or \
+             path.startswith("/api/login") or path.startswith("/api/setup")
+    if public:
+        return await handler(request)
+    user = current_user(request)
+    if user is None:
+        if path.startswith("/api/"):
+            return web.json_response({"ok": False, "error": "الجلسة منتهية — سجّل الدخول من جديد."},
+                                     status=401)
+        raise web.HTTPFound("login")
+    request["user"] = user
+    if request.method == "POST" and \
+            request.headers.get("X-Requested-With") != "fetch":
+        if path.startswith("/api/"):
+            return web.json_response({"ok": False, "error": "طلب مرفوض — رأس الأمان مفقود."},
+                                     status=403)
+    return await handler(request)
+
+
+def jr(data, status=200):
+    return web.json_response(data, status=status,
+                             dumps=lambda d: json.dumps(d, ensure_ascii=False))
+
+
+def jerr(msg, status=400):
+    return jr({"ok": False, "error": msg}, status)
+
+
+async def read_json(request):
+    try:
+        d = await request.json()
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cid(request):
+    try:
+        return int(request.match_info.get("cid", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+# ═══════════════ المسارات ═══════════════
+
+async def h_health(request):
+    return jr({"ok": True, "version": PANEL_VERSION})
+
+
+async def h_setup(request):
+    if admin_exists():
+        raise web.HTTPFound("login")
+    return web.Response(body=LOGIN_HTML.replace("__MODE__", "setup").encode("utf-8"),
+                        content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def h_api_setup(request):
+    if admin_exists():
+        return jerr("المالك موجود أصلاً — افتح /login.", 403)
+    d = await read_json(request)
+    pw = str(d.get("password") or "")
+    if len(pw) < 8:
+        return jerr("كلمة المرور قصيرة — 8 أحرف على الأقل.")
+    admin_create(str(d.get("username") or "owner").strip()[:40] or "owner", pw)
+    audit("setup", None, "أُنشئ حساب المالك", request.remote or "")
+    resp = jr({"ok": True})
+    resp.set_cookie("panel_session", session_create(), **_cookie_opts(request))
+    return resp
+
+
+async def h_login(request):
+    if not admin_exists():
+        raise web.HTTPFound("setup")
+    return web.Response(body=LOGIN_HTML.replace("__MODE__", "login").encode("utf-8"),
+                        content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def h_api_login(request):
+    ip = request.remote or ""
+    if _locked(ip):
+        return jerr("محاولات كثيرة — انتظر 10 دقائق ثم أعد المحاولة.", 429)
+    d = await read_json(request)
+    user = admin_verify(str(d.get("password") or ""))
+    if not user:
+        _fail(ip)
+        audit("login_fail", None, "كلمة مرور خاطئة", ip)
+        return jerr("كلمة المرور غير صحيحة.", 401)
+    _clear(ip)
+    audit("login_ok", None, "دخول المالك", ip)
+    resp = jr({"ok": True, "username": user})
+    resp.set_cookie("panel_session", session_create(), **_cookie_opts(request))
+    return resp
+
+
+async def h_api_logout(request):
+    session_destroy(request.cookies.get("panel_session", ""))
+    audit("logout", None, "خروج", request.remote or "")
+    resp = jr({"ok": True})
+    resp.del_cookie("panel_session", path="/")
+    return resp
+
+
+async def h_api_me(request):
+    return jr({"ok": True, "username": request["user"], "version": PANEL_VERSION})
+
+
+async def h_dashboard(request):
+    return web.Response(body=DASHBOARD_HTML.encode("utf-8"),
+                        content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def h_overview(request):
+    return jr({"ok": True, "overview": overview()})
+
+
+async def h_companies(request):
+    return jr({"ok": True, "companies": companies_list(),
+               "catalog": {k: v for k, v in FEATURE_CATALOG.items()},
+               "plans": {k: v[0] for k, v in PLANS.items()}})
+
+
+async def h_company_add(request):
+    d = await read_json(request)
+    co, err = company_create(d)
+    if err:
+        return jerr(err)
+    audit("company_create", co["id"], "أُضيفت شركة: " + co["name"], request.remote or "")
+    return jr({"ok": True, "company": co})
+
+
+async def h_company_edit(request):
+    cid = _cid(request)
+    d = await read_json(request)
+    co, err = company_edit(cid, d)
+    if err:
+        return jerr(err)
+    audit("company_edit", cid, "تعديل بيانات «" + co["name"] + "»", request.remote or "")
+    return jr({"ok": True, "company": co})
+
+
+async def h_company_delete(request):
+    cid = _cid(request)
+    co = company_get(cid)
+    if not co:
+        return jerr("الشركة غير موجودة.", 404)
+    ok, err = company_delete(cid)
+    if err:
+        return jerr(err)
+    audit("company_delete", cid, "حُذفت شركة: " + co["name"], request.remote or "")
+    return jr({"ok": True})
+
+
+async def h_company_get(request):
+    cid = _cid(request)
+    co = company_get(cid)
+    if not co:
+        return jerr("الشركة غير موجودة.", 404)
+    loop = asyncio.get_event_loop()
+    eff = await loop.run_in_executor(None, features_effective, cid)
+    return jr({"ok": True, "company": co, "features": eff,
+               "subscription": co["subscription"],
+               "audit": audit_list(30, cid),
+               "pushes": [p for p in pushes_list(10) if p["company_id"] == cid]})
+
+
+async def h_key_regen(request):
+    cid = _cid(request)
+    if not company_get(cid):
+        return jerr("الشركة غير موجودة.", 404)
+    k = key_regen(cid)
+    audit("key_regen", cid, "أُعيد توليد مفتاح التكامل", request.remote or "")
+    return jr({"ok": True, "integration_key": k})
+
+
+async def h_features_save(request):
+    cid = _cid(request)
+    d = await read_json(request)
+    eff, err = features_save(cid, d)
+    if err:
+        return jerr(err)
+    co = company_get(cid)
+    audit("features_save", cid, "حُفظت الصلاحيات (" +
+          str(len((d.get("features") or {}))) + " مفتاحاً)", request.remote or "")
+    out = {"ok": True, "features": eff}
+    if d.get("push"):
+        push = await push_company(company_get(cid), request.remote or "")
+        out["push"] = {"ok": push["ok"], "method": push["method"], "detail": push["detail"]}
+    return jr(out)
+
+
+async def h_subscription_save(request):
+    cid = _cid(request)
+    d = await read_json(request)
+    sub, err = sub_save(cid, d)
+    if err:
+        return jerr(err)
+    audit("subscription_save", cid, "اشتراك «" + sub["label"] + "» — " + sub["status_label"],
+          request.remote or "")
+    out = {"ok": True, "subscription": sub}
+    if d.get("push"):
+        push = await push_company(company_get(cid), request.remote or "")
+        out["push"] = {"ok": push["ok"], "method": push["method"], "detail": push["detail"]}
+    return jr(out)
+
+
+async def h_push(request):
+    cid = _cid(request)
+    co = company_get(cid)
+    if not co:
+        return jerr("الشركة غير موجودة.", 404)
+    push = await push_company(co, request.remote or "")
+    return jr({"ok": True, "push": {"ok": push["ok"], "method": push["method"],
+                                    "detail": push["detail"]}})
+
+
+async def h_test(request):
+    cid = _cid(request)
+    co = company_get(cid)
+    if not co:
+        return jerr("الشركة غير موجودة.", 404)
+    return jr({"ok": True, "result": await test_company(co)})
+
+
+async def h_audit(request):
+    return jr({"ok": True, "audit": audit_list(80)})
+
+
+def build_app():
+    app = web.Application(middlewares=[auth_mw], client_max_size=2 * 1024 * 1024)
+    app.router.add_get("/health", h_health)
+    app.router.add_get("/login", h_login)
+    app.router.add_post("/api/login", h_api_login)
+    app.router.add_get("/setup", h_setup)
+    app.router.add_post("/api/setup", h_api_setup)
+    app.router.add_get("/", h_dashboard)
+    app.router.add_get("/api/me", h_api_me)
+    app.router.add_post("/api/logout", h_api_logout)
+    app.router.add_get("/api/overview", h_overview)
+    app.router.add_get("/api/companies", h_companies)
+    app.router.add_post("/api/companies", h_company_add)
+    app.router.add_get("/api/companies/{cid}", h_company_get)
+    app.router.add_post("/api/companies/{cid}", h_company_edit)
+    app.router.add_delete("/api/companies/{cid}", h_company_delete)
+    app.router.add_post("/api/companies/{cid}/regen-key", h_key_regen)
+    app.router.add_post("/api/companies/{cid}/features", h_features_save)
+    app.router.add_post("/api/companies/{cid}/subscription", h_subscription_save)
+    app.router.add_post("/api/companies/{cid}/push", h_push)
+    app.router.add_post("/api/companies/{cid}/test", h_test)
+    app.router.add_get("/api/audit", h_audit)
+    return app
+
+
+# ═══════════════ الواجهات ═══════════════
+
+LOGIN_HTML = r"""<!doctype html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b2559">
+<title>لوحة تحكم الشركات</title>
+<style>
+:root { --navy:#1b2559; --bg:#f4f6fa; --card:#fff; --line:#e3e6ec;
+        --ink:#1d2433; --mut:#6d7280; --acc:#17603c; --acc2:#2fa36b; --red:#c23b3b; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;
+       background:var(--bg); color:var(--ink); min-height:100vh;
+       display:flex; align-items:center; justify-content:center; padding:20px; }
+.box { background:var(--card); border:1px solid var(--line); border-radius:18px;
+       width:100%; max-width:400px; padding:28px 24px;
+       box-shadow:0 8px 30px rgba(27,37,89,.10); }
+.logo { width:64px; height:64px; border-radius:18px; background:var(--navy); color:#fff;
+        display:flex; align-items:center; justify-content:center; font-size:30px; margin:0 auto 14px; }
+h1 { font-size:18px; text-align:center; }
+p.sub { font-size:13px; color:var(--mut); text-align:center; margin:6px 0 18px; line-height:1.7; }
+label { display:block; font-size:13px; color:var(--mut); margin-bottom:6px; }
+input { width:100%; padding:12px 14px; border:1px solid var(--line); border-radius:12px;
+        font-size:15px; font-family:inherit; background:var(--bg); }
+button { width:100%; margin-top:14px; padding:13px; border:0; border-radius:12px;
+         background:var(--navy); color:#fff; font-size:15px; font-weight:800;
+         cursor:pointer; font-family:inherit; }
+button:disabled { opacity:.6; cursor:default; }
+.err { display:none; background:#fdecec; color:var(--red); border:1px solid #f3c4c4;
+       border-radius:10px; padding:10px 12px; font-size:13px; margin-top:12px; }
+.hint { font-size:11.5px; color:var(--mut); margin-top:14px; line-height:1.8; text-align:center; }
+</style>
+</head>
+<body data-mode="__MODE__">
+<div class="box">
+  <div class="logo">🎛️</div>
+  <h1>لوحة تحكم الشركات</h1>
+  <p class="sub" id="sub">إدارة تطبيقات المخزون وصلاحياتها واشتراكاتها</p>
+  <label for="pw">كلمة مرور المالك</label>
+  <input id="pw" type="password" autocomplete="current-password" placeholder="••••••••">
+  <div class="err" id="err"></div>
+  <button id="go">دخول اللوحة</button>
+  <div class="hint">الجلسة محمية بكوكي موقّع وكلمة مرور مشفرة PBKDF2.
+  <br>بعد 5 محاولات فاشلة يُقفل الدخول 10 دقائق.</div>
+</div>
+<script>
+(function(){
+"use strict";
+var mode = document.body.dataset.mode;
+var $ = function(s){ return document.querySelector(s); };
+function err(m){ var e=$("#err"); e.style.display = m ? "block" : "none"; e.textContent = m || ""; }
+if (mode === "setup") {
+  document.querySelector("h1").textContent = "تأسيس اللوحة";
+  $("#sub").textContent = "أول تشغيل — أنشئ كلمة مرور المالك (8 أحرف على الأقل)";
+  $("#go").textContent = "إنشاء كلمة المرور والدخول";
+}
+$("#go").addEventListener("click", async function(){
+  var b = $("#go"); err("");
+  var pw = $("#pw").value;
+  if (!pw) { err("اكتب كلمة المرور."); return; }
+  b.disabled = true; var old = b.textContent; b.textContent = "…";
+  try {
+    var _pb = (location.pathname.replace(/\/+$/, "").indexOf("/companies") === 0) ? "/companies" : "";
+    var res = await fetch(_pb + (mode === "setup" ? "/api/setup" : "/api/login"), {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+      body: JSON.stringify({ password: pw }) });
+    var d = null; try { d = await res.json(); } catch(e) {}
+    if (!res.ok) { err((d && d.error) || ("HTTP " + res.status)); return; }
+    location.href = _pb + "/";
+  } catch(e) { err(e.message || "خطأ شبكة"); }
+  finally { b.disabled = false; b.textContent = old; }
+});
+$("#pw").addEventListener("keydown", function(e){ if (e.key === "Enter") $("#go").click(); });
+})();
+</script>
+</body>
+</html>
+"""
+
+DASHBOARD_HTML = r"""<!doctype html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b2559">
+<title>لوحة تحكم الشركات</title>
+<style>
+:root { --navy:#1b2559; --navy2:#131a40; --bg:#f4f6fa; --card:#fff; --line:#e3e6ec;
+        --ink:#1d2433; --mut:#6d7280; --acc:#17603c; --acc2:#2fa36b;
+        --gold:#d9a441; --red:#c23b3b; --blue:#5865f2; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;
+       background:var(--bg); color:var(--ink); }
+.shell { display:flex; min-height:100vh; }
+/* الشريط الجانبي */
+.side { width:236px; flex:0 0 236px; background:var(--navy); color:#fff;
+        display:flex; flex-direction:column; padding:18px 14px; position:sticky; top:0;
+        height:100vh; }
+.brand { display:flex; gap:10px; align-items:center; padding:4px 8px 16px;
+         border-bottom:1px solid rgba(255,255,255,.14); }
+.brand .ic { font-size:26px; }
+.brand b { font-size:15px; display:block; }
+.brand small { font-size:10.5px; opacity:.65; display:block; margin-top:2px; }
+.side nav { margin-top:14px; display:flex; flex-direction:column; gap:6px; }
+.navbtn { text-align:right; background:transparent; border:0; color:#c9cfdb;
+          padding:11px 12px; border-radius:11px; font-size:14px; font-weight:700;
+          cursor:pointer; font-family:inherit; }
+.navbtn:hover { background:rgba(255,255,255,.08); color:#fff; }
+.navbtn.on { background:rgba(255,255,255,.14); color:#fff; }
+.sidefoot { margin-top:auto; border-top:1px solid rgba(255,255,255,.14);
+            padding-top:12px; font-size:12px; display:flex; flex-direction:column; gap:8px; }
+.sidefoot .dim { opacity:.55; font-size:10.5px; }
+/* المحتوى */
+.main { flex:1; padding:22px 24px 60px; min-width:0; }
+h2.page { font-size:20px; margin-bottom:4px; }
+p.psub { font-size:13px; color:var(--mut); margin-bottom:18px; }
+.cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr));
+         gap:12px; margin-bottom:18px; }
+.stat { background:var(--card); border:1px solid var(--line); border-radius:14px;
+        padding:14px 16px; }
+.stat b { font-size:26px; display:block; }
+.stat span { font-size:12.5px; color:var(--mut); }
+.sec { background:var(--card); border:1px solid var(--line); border-radius:14px;
+       padding:16px; margin-bottom:16px; }
+.sec h3 { font-size:15px; margin-bottom:10px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(270px,1fr)); gap:12px; }
+.cocard { background:var(--card); border:1px solid var(--line); border-radius:14px;
+          padding:14px; cursor:pointer; transition:box-shadow .15s; }
+.cocard:hover { box-shadow:0 4px 14px rgba(27,37,89,.12); }
+.cocard b { font-size:15px; }
+.cocard .sm { font-size:12px; color:var(--mut); margin-top:2px; }
+.brow { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+.badge { display:inline-block; padding:3px 10px; border-radius:999px;
+         font-size:11.5px; font-weight:800; white-space:nowrap; }
+.bg-green { background:#e2f5ea; color:#17603c; }
+.bg-amber { background:#fff8e6; color:#7a4c07; }
+.bg-red { background:#fdecec; color:#c23b3b; }
+.bg-gray { background:#eef0f4; color:#4a5060; }
+.bg-blue { background:#ecefff; color:#2b3a8f; }
+.bg-gold { background:#fff1e0; color:#8a4d0b; }
+.btn { display:inline-block; border:0; border-radius:11px; padding:10px 16px;
+       font-size:13.5px; font-weight:800; cursor:pointer; font-family:inherit;
+       background:var(--navy); color:#fff; }
+.btn.pri { background:var(--acc2); }
+.btn.ghost { background:transparent; border:1px solid var(--line); color:var(--ink); }
+.btn.danger { background:#fdecec; color:var(--red); border:1px solid #f3c4c4; }
+.btn.sm { padding:7px 12px; font-size:12.5px; }
+.btn:disabled { opacity:.55; cursor:default; }
+.btnrow { display:flex; flex-wrap:wrap; gap:8px; }
+.tbl-wrap { overflow-x:auto; }
+table { width:100%; border-collapse:collapse; }
+th, td { padding:9px 10px; border-bottom:1px solid var(--line); text-align:right;
+         font-size:13px; white-space:nowrap; }
+th { color:var(--mut); font-size:11.5px; font-weight:800; }
+td.wrap { white-space:normal; min-width:200px; }
+.in { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:10px;
+      font-size:14px; font-family:inherit; background:#fff; color:var(--ink); }
+.in:focus { outline:2px solid rgba(47,163,107,.35); }
+label.f { display:block; font-size:12.5px; color:var(--mut); margin:10px 0 6px; }
+.frow { display:flex; align-items:center; gap:12px; padding:12px 4px;
+        border-bottom:1px solid var(--line); }
+.frow:last-of-type { border-bottom:0; }
+.ftxt { flex:1; min-width:0; }
+.ftxt b { font-size:14px; display:block; }
+.ftxt small { font-size:12px; color:var(--mut); display:block; margin-top:2px; line-height:1.6; }
+.sw { position:relative; display:inline-block; width:46px; height:26px; flex:0 0 46px; }
+.sw input { opacity:0; width:0; height:0; }
+.sw i { position:absolute; inset:0; background:#c9cfdb; border-radius:999px;
+        transition:.2s; cursor:pointer; }
+.sw i:before { content:""; position:absolute; top:3px; right:3px; width:20px; height:20px;
+               background:#fff; border-radius:50%; transition:.2s; }
+.sw input:checked + i { background:var(--acc2); }
+.sw input:checked + i:before { transform:translateX(-20px); }
+.lim { width:110px; flex:0 0 110px; }
+.tabs { display:flex; gap:4px; border-bottom:2px solid var(--line); margin:14px 0; }
+.tabbtn { background:transparent; border:0; font-family:inherit; font-size:13.5px;
+          font-weight:800; color:var(--mut); padding:10px 14px; cursor:pointer;
+          border-bottom:3px solid transparent; margin-bottom:-2px; }
+.tabbtn.on { color:var(--navy); border-bottom-color:var(--navy); }
+.note { background:#f6f7f9; border:1px solid var(--line); border-radius:11px;
+        padding:10px 12px; font-size:12.5px; color:var(--mut); line-height:1.8; margin-bottom:12px; }
+.note b { color:var(--ink); }
+.keybox { background:var(--navy2); color:#cfe7d8; border-radius:11px; padding:12px 14px;
+          font-size:13px; font-family:monospace; word-break:break-all; margin-top:8px; }
+.testline { display:flex; gap:8px; align-items:flex-start; padding:8px 0;
+            border-bottom:1px dashed var(--line); font-size:13px; }
+.testline:last-child { border-bottom:0; }
+.overlay { position:fixed; inset:0; background:rgba(16,20,27,.55); z-index:50;
+           display:flex; align-items:center; justify-content:center; padding:16px; }
+.overlay[hidden] { display:none; }
+.modal { background:var(--card); border-radius:16px; width:100%; max-width:540px;
+         max-height:90vh; overflow:auto; padding:18px; }
+.modal h3 { margin-bottom:6px; }
+.toast { position:fixed; right:50%; transform:translateX(50%); bottom:20px;
+         background:var(--navy2); color:#fff; border:1px solid #2e3a7a; font-size:13.5px;
+         font-weight:700; padding:11px 18px; border-radius:999px; opacity:0;
+         pointer-events:none; transition:opacity .25s; max-width:92vw; z-index:99; }
+.toast.show { opacity:1; }
+.back { background:transparent; border:0; color:var(--blue); font-family:inherit;
+        font-size:13px; font-weight:800; cursor:pointer; padding:0; margin-bottom:10px; }
+.pushline { font-size:12.5px; color:var(--mut); margin-top:8px; line-height:1.7; }
+.empty { text-align:center; color:var(--mut); font-size:13.5px; padding:26px; }
+@media (max-width: 900px) {
+  .shell { flex-direction:column; }
+  .side { width:100%; flex:none; height:auto; position:static; padding:12px 14px 10px; }
+  .brand { border-bottom:0; padding-bottom:8px; }
+  .side nav { flex-direction:row; overflow-x:auto; margin-top:4px; }
+  .navbtn { white-space:nowrap; padding:9px 13px; }
+  .sidefoot { margin-top:10px; flex-direction:row; align-items:center;
+              border-top:0; padding-top:0; gap:10px; }
+  .main { padding:16px 14px 50px; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="side">
+    <div class="brand"><span class="ic">🎛️</span>
+      <div><b>لوحة تحكم الشركات</b><small>تطبيقات المخزون — الصلاحيات والاشتراكات</small></div>
+    </div>
+    <nav>
+      <button class="navbtn on" data-view="overview">📊 نظرة عامة</button>
+      <button class="navbtn" data-view="companies">🏢 الشركات</button>
+      <button class="navbtn" data-view="audit">🗒️ سجل النشاط</button>
+    </nav>
+    <div class="sidefoot">
+      <span>👤 <span id="meName">…</span></span>
+      <span class="dim" id="ver"></span>
+      <button class="btn ghost sm" id="btnLogout" style="color:#cfe7d8;border-color:#3a4780">خروج</button>
+    </div>
+  </aside>
+  <main class="main" id="main"></main>
+</div>
+<div class="overlay" id="ov" hidden><div class="modal" id="modal"></div></div>
+<div class="toast" id="toast"></div>
+<script>
+(function(){
+"use strict";
+var S = { cur:null, catalog:{}, plans:{}, tab:"features", keyVisible:false };
+var $ = function(s){ return document.querySelector(s); };
+function esc(s){ var d=document.createElement("div"); d.textContent=(s==null?"":String(s)); return d.innerHTML; }
+function toast(m, ok){
+  var t=$("#toast"); t.textContent=m; t.classList.add("show");
+  t.style.borderColor = (ok===false) ? "#c23b3b" : "#2e3a7a";
+  clearTimeout(t._h);
+  t._h = setTimeout(function(){ t.classList.remove("show"); }, 3200);
+}
+function fmtTs(s){ try { return new Date(s).toLocaleString("ar",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}); } catch(e){ return String(s||""); } }
+function _pbase(){ var p = location.pathname.replace(/\/+$/, ""); return p.indexOf("/companies") === 0 ? "/companies" : ""; }
+function _papi(path){ return path.indexOf("/api") === 0 ? _pbase() + path : path; }
+async function api(path, opt){
+  opt = opt || {};
+  opt.headers = Object.assign({ "X-Requested-With": "fetch" }, opt.headers || {});
+  opt.credentials = "same-origin";
+  var r;
+  try { r = await fetch(_papi(path), opt); }
+  catch(e) { throw new Error("خطأ شبكة — تحقق من الاتصال بالخادم"); }
+  if (r.status === 401) { location.href = _pbase() + "/login"; throw new Error("الجلسة منتهية"); }
+  var d = null; try { d = await r.json(); } catch(e) {}
+  if (!r.ok) throw new Error((d && d.error) || ("HTTP " + r.status));
+  return d;
+}
+var ACTION = { company_create:"إضافة شركة", company_edit:"تعديل شركة",
+  company_delete:"حذف شركة", features_save:"حفظ الصلاحيات",
+  subscription_save:"حفظ الاشتراك", push_ok:"دفع ناجح", push_fail:"فشل دفع",
+  connection_test:"فحص اتصال", key_regen:"إعادة توليد المفتاح",
+  login_ok:"دخول المالك", login_fail:"محاولة دخول فاشلة", logout:"خروج", setup:"تأسيس اللوحة" };
+function actionLabel(a){ return ACTION[a] || a; }
+function subBadge(s){
+  if (!s || !s.plan) return '<span class="badge bg-gray">بلا اشتراك</span>';
+  if (s.status === "active") return '<span class="badge bg-green">' + esc(s.status_label) + '</span>';
+  if (s.status === "expiring") return '<span class="badge bg-amber">' + esc(s.status_label + (s.days != null ? " — " + s.days + " يوم" : "")) + '</span>';
+  if (s.status === "expired") return '<span class="badge bg-red">منتهية</span>';
+  return '<span class="badge bg-gray">بلا اشتراك</span>';
+}
+function pushBadge(p){
+  if (!p) return '<span class="badge bg-gray">لم يُدفع بعد</span>';
+  return p.ok ? '<span class="badge bg-green">دفع ناجح ✓</span>'
+              : '<span class="badge bg-red">فشل آخر دفع ✗</span>';
+}
+function armDouble(btn, fn){
+  var label = btn.textContent;
+  btn.addEventListener("click", function(){
+    if (btn._armed) { btn._armed = false; btn.textContent = label; btn.classList.remove("danger"); fn(); return; }
+    btn._armed = true; btn.textContent = "متأكد؟ اضغط مجدداً"; btn.classList.add("danger");
+    setTimeout(function(){ if (btn._armed) { btn._armed = false; btn.textContent = label; btn.classList.remove("danger"); } }, 4000);
+  });
+}
+function daysText(days){
+  if (days == null) return "بلا تاريخ انتهاء";
+  if (days < 0) return "انتهى قبل " + Math.abs(days) + " يوم";
+  if (days === 0) return "ينتهي اليوم";
+  return "متبقٍ " + days + " يوم";
+}
+
+/* ── نظرة عامة ── */
+async function loadOverview(){
+  var main = $("#main");
+  main.innerHTML = '<p class="psub">جارِ التحميل…</p>';
+  var d = await api("/api/overview");
+  var o = d.overview;
+  var h = '<h2 class="page">نظرة عامة</h2><p class="psub">كل تطبيقات الشركات في سطر واحد</p>';
+  h += '<div class="cards">'
+    + '<div class="stat"><b>' + o.companies + '</b><span>شركات / تطبيقات</span></div>'
+    + '<div class="stat"><b style="color:#17603c">' + o.active + '</b><span>اشتراكات سارية</span></div>'
+    + '<div class="stat"><b style="color:#8a4d0b">' + o.expiring + '</b><span>تنتهي قريباً</span></div>'
+    + '<div class="stat"><b style="color:#c23b3b">' + o.expired + '</b><span>منتهية</span></div>'
+    + '<div class="stat"><b style="color:#6d7280">' + (o.no_sub || 0) + '</b><span>بلا اشتراك</span></div>'
+    + '</div>';
+  if ((o.expiring_list || []).length || (o.expired_list || []).length) {
+    h += '<div class="sec"><h3>⏰ تنبيهات الاشتراكات</h3><div class="tbl-wrap"><table><thead><tr><th>الشركة</th><th>الحالة</th><th>الانتهاء</th><th></th></tr></thead><tbody>';
+    (o.expired_list || []).forEach(function(x){
+      h += '<tr><td><b>' + esc(x.name) + '</b></td><td><span class="badge bg-red">منتهية</span></td><td>' + esc(x.end_date || "—") + '</td><td><button class="btn ghost sm" data-open="' + x.id + '">إدارة</button></td></tr>';
+    });
+    (o.expiring_list || []).forEach(function(x){
+      h += '<tr><td><b>' + esc(x.name) + '</b></td><td><span class="badge bg-amber">' + daysText(x.days) + '</span></td><td>' + esc(x.end_date || "—") + '</td><td><button class="btn ghost sm" data-open="' + x.id + '">إدارة</button></td></tr>';
+    });
+    h += '</tbody></table></div></div>';
+  }
+  h += '<div class="sec"><h3>🚀 آخر عمليات الدفع</h3>';
+  var ps = o.recent_pushes || [];
+  if (!ps.length) { h += '<div class="empty">لا عمليات دفع بعد — افتح شركة واضغط «دفع الإعدادات»</div>'; }
+  else {
+    h += '<div class="tbl-wrap"><table><thead><tr><th>الشركة</th><th>النتيجة</th><th>القناة</th><th>التفاصيل</th><th>الوقت</th></tr></thead><tbody>';
+    ps.forEach(function(p){
+      h += '<tr><td><b>' + esc(p.company_name || ("#" + p.company_id)) + '</b></td><td>'
+        + (p.ok ? '<span class="badge bg-green">نجح</span>' : '<span class="badge bg-red">فشل</span>')
+        + '</td><td>' + esc(p.method) + '</td><td class="wrap">' + esc(p.detail) + '</td><td>' + esc(fmtTs(p.ts)) + '</td></tr>';
+    });
+    h += '</tbody></table></div>';
+  }
+  h += '</div>';
+  main.innerHTML = h;
+  main.querySelectorAll("[data-open]").forEach(function(b){
+    b.addEventListener("click", function(){ openCompany(Number(b.dataset.open)); });
+  });
+}
+
+/* ── الشركات ── */
+async function loadCompanies(){
+  var main = $("#main");
+  main.innerHTML = '<p class="psub">جارِ التحميل…</p>';
+  var d = await api("/api/companies");
+  S.catalog = d.catalog; S.plans = d.plans;
+  var cos = d.companies;
+  var h = '<div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px">'
+    + '<div><h2 class="page">الشركات</h2><p class="psub">كل شركة = تطبيق مخزون خاص بعمالها</p></div>'
+    + '<button class="btn pri" id="btnAddCo">＋ إضافة شركة</button></div>';
+  if (!cos.length) { h += '<div class="sec empty">لا شركات بعد — أضف أول شركة واربط تطبيقها</div>'; }
+  else {
+    h += '<div class="grid">';
+    cos.forEach(function(c){
+      h += '<div class="cocard" data-open="' + c.id + '">'
+        + '<b>' + esc(c.name) + '</b>'
+        + (c.contact ? '<div class="sm">' + esc(c.contact) + '</div>' : '<div class="sm">بلا بيانات تواصل</div>')
+        + '<div class="brow">' + subBadge(c.subscription) + pushBadge(c.last_push)
+        + (c.status === "active" ? '<span class="badge bg-blue">نشط</span>' : '<span class="badge bg-gray">موقوف</span>')
+        + '</div></div>';
+    });
+    h += '</div>';
+  }
+  main.innerHTML = h;
+  $("#btnAddCo").addEventListener("click", addCompanyModal);
+  main.querySelectorAll("[data-open]").forEach(function(el){
+    el.addEventListener("click", function(){ openCompany(Number(el.dataset.open)); });
+  });
+}
+
+function addCompanyModal(){
+  var ov = $("#ov"), m = $("#modal");
+  ov.hidden = false;
+  m.innerHTML = '<h3>＋ إضافة شركة جديدة</h3>'
+    + '<p class="psub">تُنشأ للشركة بطاقة تطبيق + مفتاح تكامل خاص بها فوراً</p>'
+    + '<label class="f">اسم الشركة / التطبيق *</label><input class="in" id="mName" maxlength="80">'
+    + '<label class="f">تواصل المالك (اسم/هاتف)</label><input class="in" id="mContact" maxlength="120">'
+    + '<label class="f">رابط خدمة التطبيق (بعد نشره — يمكن لاحقاً)</label><input class="in" id="mService" placeholder="https://app-company.onrender.com" dir="ltr">'
+    + '<label class="f">رابط قاعدة الشركة (اختياري — للدفع المباشر)</label><input class="in" id="mDb" placeholder="postgresql://…" dir="ltr">'
+    + '<label class="f">ملاحظة</label><input class="in" id="mNotes" maxlength="300">'
+    + '<div class="btnrow" style="margin-top:14px">'
+    + '<button class="btn pri" id="mCreate" style="flex:1">إنشاء البطاقة</button>'
+    + '<button class="btn ghost" id="mCancel">إلغاء</button></div>';
+  $("#mCancel").addEventListener("click", function(){ ov.hidden = true; });
+  $("#mCreate").addEventListener("click", async function(){
+    var b = $("#mCreate"); b.disabled = true;
+    try {
+      var d = await api("/api/companies", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: $("#mName").value.trim(), contact: $("#mContact").value.trim(),
+                               service_url: $("#mService").value.trim(), db_url: $("#mDb").value.trim(),
+                               notes: $("#mNotes").value.trim() }) });
+      ov.hidden = true;
+      toast("أُنشئت البطاقة — انسخ مفتاح التكامل ✅");
+      openCompany(d.company.id);
+    } catch(e) { toast(e.message, false); }
+    finally { b.disabled = false; }
+  });
+  $("#mName").focus();
+}
+
+/* ── تفاصيل شركة ── */
+async function openCompany(id){
+  var main = $("#main");
+  main.innerHTML = '<p class="psub">جارِ التحميل…</p>';
+  var d = await api("/api/companies/" + id);
+  S.cur = d; S.tab = "features"; S.keyVisible = false;
+  renderCompany();
+}
+function renderCompany(){
+  var c = S.cur.company;
+  var main = $("#main");
+  var h = '<button class="back" id="btnBack">← رجوع إلى الشركات</button>'
+    + '<h2 class="page">' + esc(c.name) + '</h2>'
+    + '<div class="brow" style="margin-bottom:14px">' + subBadge(c.subscription) + pushBadge(c.last_push)
+    + (c.status === "active" ? '<span class="badge bg-blue">نشط</span>' : '<span class="badge bg-gray">موقوف</span>')
+    + '</div>'
+    + '<div class="btnrow" style="margin-bottom:16px">'
+    + '<button class="btn ghost" id="btnTest">🔌 فحص الاتصال</button>'
+    + '<button class="btn" id="btnPush">🚀 دفع الإعدادات الآن</button>'
+    + '<button class="btn danger" id="btnDel">🗑 حذف الشركة</button>'
+    + '</div>'
+    + '<div class="sec" id="testBox" hidden></div>'
+    + '<div class="tabs">'
+    + '<button class="tabbtn" data-tab="features">🔑 الميزات والصلاحيات</button>'
+    + '<button class="tabbtn" data-tab="subscription">💳 الاشتراك</button>'
+    + '<button class="tabbtn" data-tab="settings">⚙️ إعدادات الربط</button>'
+    + '<button class="tabbtn" data-tab="log">🗒️ سجل الشركة</button>'
+    + '</div><div id="tabBox"></div>';
+  main.innerHTML = h;
+  $("#btnBack").addEventListener("click", loadCompanies);
+  $("#btnTest").addEventListener("click", runTest);
+  $("#btnPush").addEventListener("click", runPush);
+  armDouble($("#btnDel"), deleteCompany);
+  main.querySelectorAll(".tabbtn").forEach(function(b){
+    b.addEventListener("click", function(){ S.tab = b.dataset.tab; renderCompany(); });
+  });
+  renderTab();
+}
+function renderTab(){
+  document.querySelectorAll(".tabbtn").forEach(function(b){
+    b.classList.toggle("on", b.dataset.tab === S.tab);
+  });
+  var box = $("#tabBox");
+  if (S.tab === "features") box.innerHTML = tabFeatures();
+  else if (S.tab === "subscription") { box.innerHTML = tabSubscription(); wireSubscription(); }
+  else if (S.tab === "settings") { box.innerHTML = tabSettings(); wireSettings(); }
+  else box.innerHTML = tabLog();
+}
+function tabFeatures(){
+  var f = S.cur.features;
+  var h = '<div class="note">📌 ما تضبطه هنا <b>يُدفع فعلياً</b> إلى تطبيق الشركة عبر بوابة التكامل '
+    + '(<span dir="ltr">/api/integration/config</span>) أو كتابةً في قاعدة الشركة. '
+    + 'تطبيق الشركة يطبّقها بعد إضافة الملف المرفق <b dir="ltr">INTEGRATION_BOT_PATCH.py</b> إلى bot.py الخاص به. '
+    + 'الدفع يظهر النتيجة الحقيقية — نجح أو فشل ولماذا.</div>';
+  Object.keys(f).forEach(function(k){
+    var x = f[k];
+    var ctrl;
+    if (x.kind === "bool") {
+      ctrl = '<label class="sw"><input type="checkbox" data-fk="' + k + '"' + (x.value ? " checked" : "") + '><i></i></label>';
+    } else {
+      ctrl = '<input class="in lim" type="number" min="1" max="1000000" data-fk="' + k + '" value="' + Number(x.value) + '">';
+    }
+    h += '<div class="frow"><div class="ftxt"><b>' + esc(x.label) + '</b><small>' + esc(x.desc) + (x.kind === "limit" ? " — حد رقمي يفرضه تطبيق الشركة" : "") + '</small></div>' + ctrl + '</div>';
+  });
+  h += '<div class="btnrow" style="margin-top:16px"><button class="btn pri" id="btnFeatSave">💾 حفظ ودفع إلى التطبيق</button></div>';
+  return h;
+}
+document.addEventListener("click", function(e){
+  if (e.target && e.target.id === "btnFeatSave") saveFeatures();
+});
+async function saveFeatures(){
+  var vals = {};
+  document.querySelectorAll("[data-fk]").forEach(function(el){
+    vals[el.dataset.fk] = (el.type === "checkbox") ? el.checked : Number(el.value);
+  });
+  var b = $("#btnFeatSave"); b.disabled = true;
+  var old = b.textContent; b.textContent = "…يحفظ ويدفع";
+  try {
+    var d = await api("/api/companies/" + S.cur.company.id + "/features", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ features: vals, push: true }) });
+    S.cur.features = d.features;
+    if (d.push && d.push.ok) toast("حُفظت ودُفعت إلى التطبيق ✅ " + (d.push.method === "db" ? "(كتابة مباشرة)" : ""));
+    else toast("حُفظت في اللوحة — لكن الدفع فشل: " + ((d.push && d.push.detail) || "؟"), false);
+    renderTab();
+  } catch(e) { toast(e.message, false); }
+  finally { b.disabled = false; b.textContent = old; }
+}
+function tabSubscription(){
+  var s = S.cur.subscription;
+  var plans = S.plans || {};
+  var opts = "";
+  Object.keys(plans).forEach(function(k){ opts += '<option value="' + k + '"' + (s.plan === k ? " selected" : "") + '>' + esc(plans[k]) + '</option>'; });
+  if (!s.plan) opts = '<option value="" selected>— اختر خطة —</option>' + opts;
+  var h = '<div class="note">حالة الاشتراك تُحسب <b>حياً</b> عند كل قراءة، وتُدفع نسخة منها مع الإعدادات '
+    + 'ليُطفئ التطبيق الميزات المدفوعة عند انتهاء الاشتراك.</div>'
+    + '<div style="margin-bottom:12px">' + subBadge(s) + ' <b style="font-size:14px">' + daysText(s.days) + '</b></div>'
+    + '<label class="f">الخطة</label><select class="in" id="sPlan">' + opts + '</select>'
+    + '<label class="f">السعر (دج — 0 = مجاني)</label><input class="in" id="sPrice" type="number" min="0" step="0.01" value="' + (s.price || 0) + '">'
+    + '<label class="f">تاريخ البدء</label><input class="in" id="sStart" type="date" value="' + esc(s.start_date || "") + '">'
+    + '<label class="f">تاريخ الانتهاء</label><input class="in" id="sEnd" type="date" value="' + esc(s.end_date || "") + '">'
+    + '<div class="btnrow" style="margin-top:10px">'
+    + '<button class="btn ghost sm" id="q30">+30 يوم</button>'
+    + '<button class="btn ghost sm" id="q365">+365 يوم</button>'
+    + '<button class="btn ghost sm" id="qPerm">خطة دائمة</button></div>'
+    + '<label class="f">ملاحظة</label><input class="in" id="sNote" maxlength="200" value="' + esc(s.note || "") + '">'
+    + '<div class="btnrow" style="margin-top:14px"><button class="btn pri" id="btnSubSave">💾 حفظ ودفع إلى التطبيق</button></div>';
+  return h;
+}
+function wireSubscription(){
+  function setEnd(days){
+    var t = new Date(); t.setDate(t.getDate() + days);
+    $("#sEnd").value = t.toISOString().slice(0, 10);
+    if ($("#sStart") && !$("#sStart").value) $("#sStart").value = new Date().toISOString().slice(0, 10);
+  }
+  $("#q30").addEventListener("click", function(){ $("#sPlan").value = "monthly"; setEnd(30); });
+  $("#q365").addEventListener("click", function(){ $("#sPlan").value = "yearly"; setEnd(365); });
+  $("#qPerm").addEventListener("click", function(){ $("#sPlan").value = "permanent"; $("#sEnd").value = ""; });
+  $("#btnSubSave").addEventListener("click", async function(){
+    var b = $("#btnSubSave"); b.disabled = true;
+    var old = b.textContent; b.textContent = "…";
+    try {
+      var d = await api("/api/companies/" + S.cur.company.id + "/subscription", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: $("#sPlan").value, price: Number($("#sPrice").value || 0),
+                               start_date: $("#sStart").value, end_date: $("#sEnd").value,
+                               note: $("#sNote").value.trim(), push: true }) });
+      S.cur.subscription = d.subscription;
+      S.cur.company.subscription = d.subscription;
+      if (d.push && d.push.ok) toast("حُفظ الاشتراك ودُفع إلى التطبيق ✅");
+      else toast("حُفظ في اللوحة — الدفع فشل: " + ((d.push && d.push.detail) || "؟"), false);
+      renderCompany();
+    } catch(e) { toast(e.message, false); }
+    finally { b.disabled = false; b.textContent = old; }
+  });
+}
+function tabSettings(){
+  var c = S.cur.company;
+  var keyShown = S.keyVisible
+    ? esc(c.integration_key)
+    : '••••••••••••••••' + esc(c.integration_key.slice(-4));
+  var h = '<label class="f">اسم الشركة</label><input class="in" id="eName" maxlength="80" value="' + esc(c.name) + '">'
+    + '<label class="f">تواصل المالك</label><input class="in" id="eContact" maxlength="120" value="' + esc(c.contact || "") + '">'
+    + '<label class="f">رابط خدمة التطبيق</label><input class="in" id="eService" dir="ltr" placeholder="https://…" value="' + esc(c.service_url || "") + '">'
+    + '<label class="f">رابط قاعدة الشركة (postgres — للدفع المباشر)</label><input class="in" id="eDb" dir="ltr" placeholder="postgresql://…" value="' + esc(c.db_url || "") + '">'
+    + '<label class="f">الحالة</label><select class="in" id="eStatus">'
+    + '<option value="active"' + (c.status === "active" ? " selected" : "") + '>نشط</option>'
+    + '<option value="paused"' + (c.status === "paused" ? " selected" : "") + '>موقوف</option></select>'
+    + '<label class="f">ملاحظة</label><input class="in" id="eNotes" maxlength="300" value="' + esc(c.notes || "") + '">'
+    + '<div class="btnrow" style="margin-top:14px"><button class="btn" id="btnCoSave">💾 حفظ البيانات</button></div>'
+    + '<h3 style="margin:20px 0 6px">🔐 مفتاح التكامل</h3>'
+    + '<p class="psub">يُستخدم في رأس <span dir="ltr">X-Integration-Key</span> لدى بوابة تطبيق الشركة — لا تشاركه.</p>'
+    + '<div class="keybox" dir="ltr">' + keyShown + '</div>'
+    + '<div class="btnrow" style="margin-top:10px">'
+    + '<button class="btn ghost sm" id="btnKeyShow">' + (S.keyVisible ? "إخفاء" : "إظهار") + '</button>'
+    + '<button class="btn ghost sm" id="btnKeyCopy">📋 نسخ</button>'
+    + '<button class="btn danger sm" id="btnKeyRegen">♻️ إعادة توليد</button></div>'
+    + '<p class="pushline">آخر دفع: ' + (c.last_push ? esc(fmtTs(c.last_push.ts)) + " — " + (c.last_push.ok ? "نجح" : "فشل") + " (" + esc(c.last_push.method) + ")" : "لم يُدفع بعد") + '</p>';
+  return h;
+}
+function wireSettings(){
+  $("#btnCoSave").addEventListener("click", async function(){
+    var b = $("#btnCoSave"); b.disabled = true;
+    var old = b.textContent; b.textContent = "…";
+    try {
+      var d = await api("/api/companies/" + S.cur.company.id, { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: $("#eName").value.trim(), contact: $("#eContact").value.trim(),
+                               service_url: $("#eService").value.trim(), db_url: $("#eDb").value.trim(),
+                               status: $("#eStatus").value, notes: $("#eNotes").value.trim() }) });
+      S.cur.company = d.company;
+      toast("حُفظت بيانات الشركة ✅");
+      renderCompany();
+    } catch(e) { toast(e.message, false); }
+    finally { b.disabled = false; b.textContent = old; }
+  });
+  $("#btnKeyShow").addEventListener("click", function(){ S.keyVisible = !S.keyVisible; renderTab(); });
+  $("#btnKeyCopy").addEventListener("click", async function(){
+    try { await navigator.clipboard.writeText(S.cur.company.integration_key); toast("نُسخ المفتاح ✅"); }
+    catch(e) { toast("انسخه يدوياً بعد الإظهار", false); }
+  });
+  armDouble($("#btnKeyRegen"), async function(){
+    try {
+      var d = await api("/api/companies/" + S.cur.company.id + "/regen-key", { method: "POST" });
+      S.cur.company.integration_key = d.integration_key;
+      S.keyVisible = true;
+      toast("أُعيد توليد المفتاح — حدّث تطبيق الشركة بالمفتاح الجديد ⚠️");
+      renderTab();
+    } catch(e) { toast(e.message, false); }
+  });
+}
+function tabLog(){
+  var rows = S.cur.audit || [];
+  var h = '<div class="tbl-wrap"><table><thead><tr><th>الوقت</th><th>الحدث</th><th>التفاصيل</th></tr></thead><tbody>';
+  if (!rows.length) h += '<tr><td colspan="3" class="empty">لا أحداث بعد</td></tr>';
+  rows.forEach(function(a){
+    h += '<tr><td>' + esc(fmtTs(a.ts)) + '</td><td><b>' + esc(actionLabel(a.action)) + '</b></td><td class="wrap">' + esc(a.details) + '</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  return h;
+}
+async function runTest(){
+  var box = $("#testBox");
+  box.hidden = false;
+  box.innerHTML = '<div class="testline">…يختبر الخدمة والقاعدة…</div>';
+  try {
+    var d = await api("/api/companies/" + S.cur.company.id + "/test", { method: "POST" });
+    var r = d.result;
+    var h = '<h3 style="margin-bottom:6px">🔌 نتيجة الفحص الحي</h3>'
+      + '<div class="testline"><span>' + (r.service.ok === true ? "✅" : (r.service.ok === false ? "❌" : "⚪")) + '</span><span><b>الخدمة:</b> ' + esc(r.service.detail) + '</span></div>'
+      + '<div class="testline"><span>' + (r.db.ok === true ? "✅" : (r.db.ok === false ? "❌" : "⚪")) + '</span><span><b>القاعدة:</b> ' + esc(r.db.detail) + '</span></div>'
+      + '<div class="testline"><span>ℹ️</span><span>بوابة التكامل تُختبر فعلياً بزر «دفع الإعدادات الآن» — النتيجة تظهر في سجل الدفع.</span></div>';
+    box.innerHTML = h;
+  } catch(e) { box.innerHTML = '<div class="testline">❌ ' + esc(e.message) + '</div>'; }
+}
+async function runPush(){
+  var b = $("#btnPush"); b.disabled = true;
+  var old = b.textContent; b.textContent = "…يدفع";
+  try {
+    var d = await api("/api/companies/" + S.cur.company.id + "/push", { method: "POST" });
+    if (d.push.ok) toast("دُفعت الإعدادات إلى التطبيق ✅ (" + d.push.method + ")");
+    else toast("الدفع فشل: " + d.push.detail, false);
+    S.cur.company.last_push = { ok: d.push.ok, ts: new Date().toISOString(), method: d.push.method, detail: d.push.detail };
+    renderCompany();
+  } catch(e) { toast(e.message, false); }
+  finally { b.disabled = false; b.textContent = old; }
+}
+async function deleteCompany(){
+  try {
+    await api("/api/companies/" + S.cur.company.id, { method: "DELETE" });
+    toast("حُذفت الشركة وسجلها ✅");
+    loadCompanies();
+  } catch(e) { toast(e.message, false); }
+}
+
+/* ── سجل النشاط العام ── */
+async function loadAudit(){
+  var main = $("#main");
+  main.innerHTML = '<p class="psub">جارِ التحميل…</p>';
+  var d = await api("/api/audit");
+  var h = '<h2 class="page">سجل النشاط</h2><p class="psub">كل ما يحدث في اللوحة — بالترتيب</p><div class="sec">';
+  h += '<div class="tbl-wrap"><table><thead><tr><th>الوقت</th><th>الحدث</th><th>الشركة</th><th>التفاصيل</th><th>IP</th></tr></thead><tbody>';
+  if (!d.audit.length) h += '<tr><td colspan="5" class="empty">لا أحداث بعد</td></tr>';
+  d.audit.forEach(function(a){
+    h += '<tr><td>' + esc(fmtTs(a.ts)) + '</td><td><b>' + esc(actionLabel(a.action)) + '</b></td><td>' + (a.company_id ? "#" + a.company_id : "—") + '</td><td class="wrap">' + esc(a.details) + '</td><td dir="ltr">' + esc(a.ip || "—") + '</td></tr>';
+  });
+  h += '</tbody></table></div></div>';
+  main.innerHTML = h;
+}
+
+/* ── التوجيه ── */
+function nav(view){
+  document.querySelectorAll(".navbtn").forEach(function(b){
+    b.classList.toggle("on", b.dataset.view === view);
+  });
+  if (view === "overview") loadOverview().catch(function(e){ toast(e.message, false); });
+  else if (view === "companies") loadCompanies().catch(function(e){ toast(e.message, false); });
+  else loadAudit().catch(function(e){ toast(e.message, false); });
+}
+document.querySelectorAll(".navbtn").forEach(function(b){
+  b.addEventListener("click", function(){ nav(b.dataset.view); });
+});
+$("#btnLogout").addEventListener("click", async function(){
+  try { await api("/api/logout", { method: "POST" }); } catch(e) {}
+  location.href = _pbase() + "/login";
+});
+$("#ov").addEventListener("click", function(e){
+  if (e.target === $("#ov")) $("#ov").hidden = true;
+});
+document.addEventListener("DOMContentLoaded", async function(){
+  try {
+    var me = await api("/api/me");
+    $("#meName").textContent = me.username;
+    $("#ver").textContent = me.version;
+    nav("overview");
+  } catch(e) { toast(e.message, false); }
+});
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def main():
+    print("═══ لوحة تحكم الشركات — " + PANEL_VERSION + " ═══")
+    print("قاعدة اللوحة:", DB_PATH)
+    init_db()
+    print("الوضع الأول:", "setup" if not admin_exists() else "login")
+    app = build_app()
+    print("الخادم يستمع على المنفذ:", PORT)
+    web.run_app(app, host="0.0.0.0", port=PORT, print=lambda *a: None)
+
+
+if __name__ == "__main__":
+    main()

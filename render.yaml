@@ -1,0 +1,18 @@
+# ═══ Render Blueprint — لوحة تحكم الشركات (خاص بالمالك فقط) ═══
+# dashboard.render.com ← New + ← Blueprint ← اختر المستودع ← Apply
+services:
+  - type: web
+    name: companies-control-panel
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python control_panel.py
+    healthCheckPath: /health
+    envVars:
+      # إلزامي: كلمة مرور المالك (أنت) — 8+ حروف قوية
+      - key: ADMIN_PASSWORD
+        sync: false
+      # اختياري: مسار قاعدة اللوحة (افتراضي panel_data.db بجانب الملف)
+      # انظر ملاحظة القرص الدائم في README قبل الإطلاق
+      - key: PANEL_DB
+        sync: false
