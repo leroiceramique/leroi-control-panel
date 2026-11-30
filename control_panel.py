@@ -21,6 +21,16 @@
     2) تخزين دائم: PANEL_DB_URL (Postgres خارجي مثل Neon/Supabase) —
        بيانات اللوحة لا تُمسح عند نشر Render أو سبات الخطة المجانية.
     3) زر نسخة احتياطية/استعادة JSON داخل اللوحة (سجل النشاط).
+  • خ4 — الجديد في هذا الإصدار (علاج خطأ 500 عند تسجيل الدخول):
+    1) لا 500 صامت: أي عطل يعود رسالة عربية مقروءة تعرضها صفحة الدخول
+       مباشرة بدل «HTTP 500» — مع سبب عطل القاعدة الحقيقي.
+    2) فحص ذاتي: /health يعرض حالة القاعدة (storage / db_ok / db_error)،
+       وشريط تحذير أحمر أعلى اللوحة عند تعذر القاعدة أو التخزين المؤقت.
+    3) تدهور آمن: تعذر قاعدة PANEL_DB_URL عند الإقلاع (3 محاولات) يقلّع
+       اللوحة على SQLite بدل سقوط الخدمة كاملة، حتى يُصحّح الرابط.
+    4) ترميز كلمة مرور القاعدة ذات الرموز (@ : / ? #) تلقائياً عند الاتصال.
+    5) كتابة سجل النشاط (audit) لم تعد تُسقط الدخول عند فشلها، وسجل
+       المالك التالف يعطي «كلمة مرور غير صحيحة» بدل انهيار الطلب.
 الأمان: كلمة مرور المالك PBKDF2-HMAC-SHA256 (200k)، جلسات موقّعة
 HMAC في كوكي HttpOnly، رأس X-Requested-With على كل تعديل.
 التشغيل: PORT=8080 ADMIN_PASSWORD=... python control_panel.py
@@ -31,11 +41,13 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import quote as _urlquote
 
 from aiohttp import web, ClientSession, ClientTimeout
 
@@ -56,7 +68,11 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P3 (ختم 3 — مسار /companies + تخزين دائم)"
+PANEL_VERSION = "P4 (ختم 4 — تشخيص ذاتي: بلا 500 صامت + فحص القاعدة في /health)"
+
+# خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
+# حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
+_db_status = {"mode": "sqlite", "ok": None, "error": "", "degraded": False}
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [PANEL] %(levelname)s %(message)s")
@@ -216,6 +232,37 @@ def _pg_dsn():
     return dsn
 
 
+_DSN_RE = re.compile(r"^(postgres(?:ql)?://)([^:@/]+):(.+)@(.+)$")
+
+
+def _dsn_fixed(dsn):
+    """خ4: كلمة مرور القاعدة التي تحوي رموزاً (@ : / ? #) تعطب الرابط —
+    نعيد بناءه مع ترميز كلمة المرور مئوياً ثم نحاول مجدداً.
+    regex يفصل عند آخر @ حتى لا يخدعنا رمز / داخل كلمة المرور (urlsplit يفشل هنا)."""
+    m = _DSN_RE.match(dsn)
+    if not m:
+        return dsn
+    scheme, user, pw, rest = m.groups()
+    return scheme + _urlquote(user, safe="") + ":" + _urlquote(pw, safe="") + "@" + rest
+
+
+def _pg_err(e):
+    """نص خطأ مقروء مع إخفاء كلمة المرور إن ظهرت داخل الرسالة."""
+    s = str(e)
+    m = _DSN_RE.match(PANEL_DB_URL)
+    if m and m.group(3):
+        s = s.replace(m.group(3), "***")
+    return s[:300]
+
+
+def _mark_db(ok, err=""):
+    """خ4: تحديث حالة القاعدة الحية المعروضة في /health وشريط اللوحة."""
+    _db_status["ok"] = ok
+    if err:
+        _db_status["error"] = (err or "")[:300]
+    _db_status["mode"] = "postgres" if USE_PG else "sqlite"
+
+
 class _PgConn:
     """غلاف psycopg2 يتصرف مثل اتصال sqlite3 داخل الكود:
     • يحوّل العلامة ? تلقائياً إلى %s
@@ -232,9 +279,26 @@ class _PgConn:
         self._ret = None
 
     def __enter__(self):
-        self._cn = psycopg2.connect(self._dsn)
-        self._cr = self._cn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        return self
+        if psycopg2 is None:
+            _mark_db(False, "psycopg2 غير مثبت في الخدمة — أضف psycopg2-binary إلى requirements.txt ثم أعد النشر")
+            raise RuntimeError(_db_status["error"])
+        # خ4: محاولتان — الرابط كما هو ثم نسخة بكلمة مرور مرمّزة،
+        # ورسالة خطأ عربية مقروءة بدل 500 صامت.
+        dsns = [self._dsn]
+        fx = _dsn_fixed(self._dsn)
+        if fx != self._dsn:
+            dsns.append(fx)
+        last = None
+        for dsn in dsns:
+            try:
+                self._cn = psycopg2.connect(dsn)
+                self._cr = self._cn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                _mark_db(True)
+                return self
+            except Exception as e:
+                last = e
+        _mark_db(False, "فشل الاتصال بقاعدة اللوحة: " + _pg_err(last))
+        raise RuntimeError(_db_status["error"])
 
     def __exit__(self, et, ev, tb):
         try:
@@ -298,6 +362,7 @@ def _conn():
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
+    _mark_db(True)
     return c
 
 
@@ -313,13 +378,42 @@ def _secret():
 
 
 def init_db():
+    global USE_PG
+    if USE_PG:
+        # خ4: قواعد Neon/Supabase بطيئة الإصابة عند إقلاع الخدمة — 3 محاولات
+        # وإن فشلت كلها تقلع اللوحة على SQLite المحلي بدل سقوط الخدمة كاملة،
+        # ويظهر السبب الحقيقي في /health وشريط اللوحة.
+        if not _pg_init_retries():
+            log.error("تعذر فتح PANEL_DB_URL — تقلّع اللوحة مؤقتاً على SQLite المحلي "
+                      "(بياناته مؤقتة على Render) حتى يُصحّح الرابط. السبب: "
+                      + str(_db_status["error"]))
+            USE_PG = False
+            _db_status["degraded"] = True   # خ4: يعمل على SQLite بدل القاعدة الدائمة
     with _conn() as c:
         c.executescript(PG_SCHEMA if USE_PG else SQLITE_SCHEMA)
         c.execute("DELETE FROM sessions WHERE expires_at < ?", (_now_iso(),))
         c.commit()
+    _mark_db(True)
     if ADMIN_PASSWORD_ENV and not admin_exists():
         admin_create("owner", ADMIN_PASSWORD_ENV)
         log.info("أُنشئ المالك من ADMIN_PASSWORD تلقائياً")
+
+
+def _pg_init_retries(attempts=3, wait=2.0):
+    err = ""
+    for i in range(attempts):
+        try:
+            with _conn() as c:
+                c.execute("SELECT 1")
+            return True
+        except Exception as e:
+            err = _pg_err(e)
+            log.warning("محاولة قاعدة اللوحة %d/%d فشلت: %s", i + 1, attempts, err)
+            if i < attempts - 1:
+                time.sleep(wait)
+    _db_status["error"] = "فشل الاتصال بعد " + str(attempts) + " محاولات: " + err
+    _mark_db(False, _db_status["error"])
+    return False
 
 
 def _now_iso():
@@ -356,9 +450,15 @@ def admin_verify(pw):
         r = c.execute("SELECT * FROM admin_user WHERE id=1").fetchone()
     if not r:
         return None
-    if hmac.compare_digest(_hash_pw(pw, r["pw_salt"], r["iterations"]), r["pw_hash"]):
-        return r["username"]
-    return None
+    try:
+        ok = hmac.compare_digest(
+            _hash_pw(pw, r["pw_salt"], int(r["iterations"] or PBKDF2_ITERS)),
+            r["pw_hash"])
+    except (ValueError, TypeError) as e:
+        # خ4: سجل مالك تالف (مثل استعادة نسخة معطوبة) — رسالة واضحة بدل 500
+        log.error("سجل المالك تالف — أعد تأسيس اللوحة أو استعد نسخة سليمة: %s", e)
+        return None
+    return r["username"] if ok else None
 
 
 def _sign(s):
@@ -792,10 +892,15 @@ def last_push(cid):
 
 
 def audit(action, company_id=None, details="", ip=""):
-    with _conn() as c:
-        c.execute("INSERT INTO audit_log (ts, action, company_id, details, ip) VALUES (?,?,?,?,?)",
-                  (_now_iso(), str(action)[:60], company_id, str(details)[:500], str(ip)[:64]))
-        c.commit()
+    # خ4: الكتابة في السجل جهد أفضل — فشلها لا يُسقط الدخول ولا العملية نفسها
+    # (كان فشل كتابة السجل يُظهر 500 عند تسجيل الدخول رغم صحة كلمة المرور)
+    try:
+        with _conn() as c:
+            c.execute("INSERT INTO audit_log (ts, action, company_id, details, ip) VALUES (?,?,?,?,?)",
+                      (_now_iso(), str(action)[:60], company_id, str(details)[:500], str(ip)[:64]))
+            c.commit()
+    except Exception as e:
+        log.warning("تعذرت كتابة سجل النشاط (%s): %s", action, _pg_err(e))
 
 
 def audit_list(limit=60, cid=None):
@@ -961,6 +1066,28 @@ def current_user(request):
 
 
 @web.middleware
+async def db_err_mw(request, handler):
+    """خ4: أي عطل غير متوقع يعود JSON مقروءاً بالعربية بدل صفحة 500 صامتة —
+    صفحة الدخول تعرض النص مباشرة فيعرف المالك السبب الحقيقي فوراً،
+   ‏والتفصيل الكامل يبقى في سجل الخدمة."""
+    try:
+        return await handler(request)
+    except web.HTTPException:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.exception("عطل في %s %s", request.method, request.path)
+        short = str(e) or type(e).__name__
+        status = 503 if isinstance(e, RuntimeError) else 500
+        if "/api/" in request.path:
+            return jr({"ok": False, "error": "عطل من الخادم: " + short,
+                       "db": dict(_db_status)}, status)
+        return web.Response(text="عطل من الخادم: " + short,
+                            status=status, content_type="text/plain", charset="utf-8")
+
+
+@web.middleware
 async def auth_mw(request, handler):
     if request.path == "/companies":            # نهاية بلا شرطة مائلة
         raise web.HTTPFound("/companies/")
@@ -1016,7 +1143,13 @@ def _cid(request):
 # ═══════════════ المسارات ═══════════════
 
 async def h_health(request):
-    return jr({"ok": True, "version": PANEL_VERSION})
+    # خ4: فحص حي يعرض حالة القاعدة نفسها — افتح /health في المتصفح
+    # وسترى فوراً هل التخزين سليم أم سبب العطل فيه
+    return jr({"ok": True, "version": PANEL_VERSION,
+               "storage": _db_status["mode"],
+               "db_ok": _db_status["ok"],
+               "db_error": _db_status["error"],
+               "degraded": _db_status["degraded"]})
 
 
 async def h_setup(request):
@@ -1075,7 +1208,11 @@ async def h_api_logout(request):
 
 
 async def h_api_me(request):
-    return jr({"ok": True, "username": request["user"], "version": PANEL_VERSION})
+    return jr({"ok": True, "username": request["user"], "version": PANEL_VERSION,
+               "storage": _db_status["mode"],
+               "db_ok": _db_status["ok"],
+               "db_error": _db_status["error"],
+               "degraded": _db_status["degraded"]})
 
 
 async def h_dashboard(request):
@@ -1223,7 +1360,8 @@ async def h_restore(request):
 
 
 def build_app():
-    app = web.Application(middlewares=[auth_mw], client_max_size=2 * 1024 * 1024)
+    app = web.Application(middlewares=[db_err_mw, auth_mw],
+                          client_max_size=2 * 1024 * 1024)  # خ4: أولاً الأخطاء المقروءة
     # خ3: كل مسار يُسجَّل مرتين — على الجذر (النشر المستقل على Render) وتحت
     # البادئة /companies (الرابط المستخدم في تطبيق المخزون والدمج داخل بوت
     # الشركة). سابقاً كانت المسارات على الجذر فقط فكان /companies/ يعطي 404.
@@ -1474,6 +1612,8 @@ label.f { display:block; font-size:12.5px; color:var(--mut); margin:10px 0 6px; 
 </style>
 </head>
 <body>
+<div id="dbwarn" hidden style="background:#c23b3b;color:#fff;padding:10px 16px;
+     font-size:13px;font-weight:700;text-align:center;line-height:1.7"></div>
 <div class="shell">
   <aside class="side">
     <div class="brand"><span class="ic">🎛️</span>
@@ -1954,6 +2094,12 @@ document.addEventListener("DOMContentLoaded", async function(){
     var me = await api("/api/me");
     $("#meName").textContent = me.username;
     $("#ver").textContent = me.version;
+    if (me.db_ok === false || me.degraded === true) {           // خ4: شريط تحذير حالة القاعدة أعلى اللوحة
+      var w = $("#dbwarn");
+      w.hidden = false;
+      w.textContent = "قاعدة اللوحة غير موصولة أو التخزين مؤقت — البيانات تُمسح بالنشر حتى يُصلح PANEL_DB_URL. السبب: "
+                      + (me.db_error || "غير معروف");
+    }
     nav("overview");
   } catch(e) { toast(e.message, false); }
 });
@@ -1975,6 +2121,8 @@ def main():
                         "أضف متغير البيئة PANEL_DB_URL (رابط Postgres مجاني مثل Neon أو Supabase) "
                         "ليصبح تخزين اللوحة دائماً — الخطوات في README.md.")
     init_db()
+    print("فحص القاعدة عند الإقلاع:", "سليم" if _db_status.get("ok")
+          else "⚠️ " + str(_db_status.get("error") or "غير معروفة"))
     print("الوضع الأول:", "setup" if not admin_exists() else "login")
     app = build_app()
     print("الخادم يستمع على المنفذ:", PORT)
