@@ -40,11 +40,25 @@
     3) keep-alive: نبضة كل 10 دقائق إلى الرابط العام (RENDER_EXTERNAL_URL
        أو KEEP_ALIVE_URLS) تمنع نوم خدمة Render، ونبضة SELECT 1 تمنع
        سبات حساب Neon — وKEEP_ALIVE=0 يعطله كلياً.
+  • خ6 — الجديد في هذا الإصدار (النقد الصريح وعلاجه):
+    1) قائمة الشركات كانت نمط N+1: استعلامان لكل شركة (اشتراك + آخر دفع)
+       — مع 10 شركات نحو 21 استعلاماً متتالياً على Neon = ثوانٍ طويلة
+       في كل عرض. صارت 3 استعلامات إجمالاً مهما كبر عدد الشركات.
+    2) كل قراءة كانت ترسل COMMIT فارغاً (معاملة بلا تغيير) — رحلة
+       شبكة مهدرة مع كل استعلام. الآن COMMIT للكتابة فقط.
+    3) ضريبة مصادقة في كل طلب (استعلاما الجلسة واسم المالك) — صارت
+       في ذاكرة قصيرة (30/60 ثانية) والخروج يسري فوراً.
+    4) سجل النشاط يُكتب في خيط خفي — لا يطيل زمن أي عملية.
+    5) عمليات القاعدة المتزامنة تُنفَّذ خارج حلقة الأحداث — طلب ثقيل
+       لم يعد يعطل بقية الطلبات أو نبضة keep-alive.
+    6) gzip للاستجابات النصية الكبيرة — الصفحة والـ JSON أصغر 4-6 مرات.
+    7) خيارات TCP keepalive على اتصال Postgres — لا يموت بصمت بعد سبات Neon.
 الأمان: كلمة مرور المالك PBKDF2-HMAC-SHA256 (200k)، جلسات موقّعة
 HMAC في كوكي HttpOnly، رأس X-Requested-With على كل تعديل.
 التشغيل: PORT=8080 ADMIN_PASSWORD=... python control_panel.py
 ═════════════════════════════════════════════════════════════════"""
 import asyncio
+import gzip
 import hashlib
 import hmac
 import json
@@ -78,7 +92,7 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P5 (ختم 5 — سرعة: اتصال معاد الاستخدام + نبضة keep-alive)"
+PANEL_VERSION = "P6 (ختم 6 — سرعة حقيقية: استعلامات مجمّعة + بلا COMMIT فارغ + ذاكرة جلسات + gzip)"
 
 # خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
 # حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
@@ -298,6 +312,7 @@ class _PgConn:
         self._cn = None
         self._cr = None
         self._ret = None
+        self._dirty = False  # خ6: COMMIT للكتابة فقط — القراءة توفر رحلة شبكة
 
     @staticmethod
     def _reset():
@@ -323,7 +338,8 @@ class _PgConn:
         last = None
         for dsn in dsns:
             try:
-                cn = psycopg2.connect(dsn)
+                cn = psycopg2.connect(dsn, keepalives=1, keepalives_idle=25,
+                                      keepalives_interval=5, keepalives_count=3)
                 _pg_pool["cn"] = cn
                 _pg_pool["cr"] = cn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
                 _pg_pool["last"] = time.time()
@@ -362,10 +378,12 @@ class _PgConn:
     def __exit__(self, et, ev, tb):
         try:
             if et is None:
-                try:
-                    self._cn.commit()
-                except Exception as e:
-                    log.warning("تعذر إتمام commit: %s", _pg_err(e))
+                if self._dirty:   # خ6: لا COMMIT فارغ بعد قراءة خالصة
+                    self._dirty = False
+                    try:
+                        self._cn.commit()
+                    except Exception as e:
+                        log.warning("تعذر إتمام commit: %s", _pg_err(e))
             else:
                 try:
                     self._cn.rollback()
@@ -398,6 +416,8 @@ class _PgConn:
             self._cn = self._connect()
             self._cr = _pg_pool["cr"]
             self._cr.execute(q, tuple(params))
+        if not q.lstrip().lower().startswith("select"):
+            self._dirty = True     # خ6
         self._ret = None
         if "returning" in q.lower():
             self._ret = self._cr.fetchone()
@@ -428,6 +448,7 @@ class _PgConn:
     def executescript(self, script):
         for stmt in [s.strip() for s in script.split(";") if s.strip()]:
             self._cr.execute(stmt)
+        self._dirty = True
 
 
 def _conn():
@@ -517,6 +538,7 @@ def admin_create(username, pw):
         c.execute("INSERT INTO admin_user (id, username, pw_salt, pw_hash, iterations, created_at) "
                   "VALUES (1, ?, ?, ?, ?, ?)", (username, salt, h, PBKDF2_ITERS, _now_iso()))
         c.commit()
+    _admin_cache["name"] = None   # خ6
 
 
 def admin_verify(pw):
@@ -539,6 +561,12 @@ def _sign(s):
     return hmac.new(_secret().encode(), s.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+# خ6: ذاكرة جلسات قصيرة — تحذف استعلامي المصادقة من كل طلب (4 رحلات
+# شبكة إلى Neon في كل نقرة). الخروج يمسح المفتاح فوراً بلا نافذة.
+_sess_cache = {}          # token -> (ok, checked_at)
+_SESS_CACHE_TTL = 30.0
+
+
 def session_create():
     token = secrets.token_urlsafe(32)
     exp = (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -546,6 +574,7 @@ def session_create():
         c.execute("INSERT INTO sessions (token, expires_at, created_at) VALUES (?, ?, ?)",
                   (token, exp, _now_iso()))
         c.commit()
+    _sess_cache[token] = (True, time.time())
     return token + "." + _sign(token)
 
 
@@ -555,10 +584,18 @@ def session_valid(cookie_val):
     token = cookie_val.rsplit(".", 1)[0]
     if not hmac.compare_digest(_sign(token), cookie_val.rsplit(".", 1)[1]):
         return None
+    now = time.time()
+    ent = _sess_cache.get(token)
+    if ent and (now - ent[1]) < _SESS_CACHE_TTL:
+        return bool(ent[0])     # خ6: بلا استعلام قاعدة في كل طلب
     with _conn() as c:
         r = c.execute("SELECT 1 FROM sessions WHERE token=? AND expires_at > ?",
                       (token, _now_iso())).fetchone()
-    return bool(r)
+    ok = bool(r)
+    _sess_cache[token] = (ok, now)
+    if len(_sess_cache) > 500:
+        _sess_cache.clear()
+    return ok
 
 
 def session_destroy(cookie_val):
@@ -568,6 +605,7 @@ def session_destroy(cookie_val):
     with _conn() as c:
         c.execute("DELETE FROM sessions WHERE token=?", (token,))
         c.commit()
+    _sess_cache.pop(token, None)   # خ6
 
 
 # قفل بسيط ضد التخمين: 5 فشل لكل IP → 10 دقائق
@@ -593,11 +631,21 @@ def _clear(ip):
 # ═══════════════ منطق الشركات والميزات والاشتراكات ═══════════════
 
 def companies_list():
+    """خ6: 3 استعلامات إجمالاً مهما كبر عدد الشركات — كانت القائمة نمط N+1:
+    استعلامان لكل شركة (اشتراك + آخر دفع)، أي 21 استعلاماً متتالياً مع
+    10 شركات = ثوانٍ من «جارِ التحميل» في كل عرض على Neon."""
     with _conn() as c:
         rows = [dict(r) for r in c.execute("SELECT * FROM companies ORDER BY id").fetchall()]
+        subs = {}
+        for r in c.execute("SELECT * FROM subscriptions").fetchall():
+            subs[r["company_id"]] = dict(r)
+        pushes = {}
+        for r in c.execute("SELECT * FROM push_log WHERE id IN "
+                           "(SELECT MAX(id) FROM push_log GROUP BY company_id)").fetchall():
+            pushes[r["company_id"]] = dict(r)
     for co in rows:
-        co["subscription"] = sub_view(sub_get(co["id"]))
-        co["last_push"] = last_push(co["id"])
+        co["subscription"] = sub_view(subs.get(co["id"]))
+        co["last_push"] = pushes.get(co["id"])
     return rows
 
 
@@ -966,15 +1014,18 @@ def last_push(cid):
 
 
 def audit(action, company_id=None, details="", ip=""):
-    # خ4: الكتابة في السجل جهد أفضل — فشلها لا يُسقط الدخول ولا العملية نفسها
-    # (كان فشل كتابة السجل يُظهر 500 عند تسجيل الدخول رغم صحة كلمة المرور)
-    try:
-        with _conn() as c:
-            c.execute("INSERT INTO audit_log (ts, action, company_id, details, ip) VALUES (?,?,?,?,?)",
-                      (_now_iso(), str(action)[:60], company_id, str(details)[:500], str(ip)[:64]))
-            c.commit()
-    except Exception as e:
-        log.warning("تعذرت كتابة سجل النشاط (%s): %s", action, _pg_err(e))
+    # خ4: الكتابة في السجل جهد أفضل — فشلها لا يُسقط الدخول ولا العملية نفسها.
+    # خ6: تُكتب في خيط خفي — لا تضيف رحلتَي شبكة إلى زمن كل عملية,
+    # والمستخدم لا ينتظر كتابة السجل أبداً.
+    def _w():
+        try:
+            with _conn() as c:
+                c.execute("INSERT INTO audit_log (ts, action, company_id, details, ip) VALUES (?,?,?,?,?)",
+                          (_now_iso(), str(action)[:60], company_id, str(details)[:500], str(ip)[:64]))
+                c.commit()
+        except Exception as e:
+            log.warning("تعذرت كتابة سجل النشاط (%s): %s", action, _pg_err(e))
+    threading.Thread(target=_w, daemon=True, name="audit-writer").start()
 
 
 def audit_list(limit=60, cid=None):
@@ -1131,12 +1182,43 @@ def _cookie_opts(request):
             "max_age": SESSION_DAYS * 86400, "path": "/"}
 
 
+# خ6: اسم المالك لا يتغير إلا عند التأسيس — ذاكرة 60 ثانية تكفي
+_admin_cache = {"name": None, "at": 0.0}
+
+
 def current_user(request):
     if session_valid(request.cookies.get("panel_session", "")):
+        now = time.time()
+        if _admin_cache["name"] and (now - _admin_cache["at"]) < 60.0:
+            return _admin_cache["name"]
         with _conn() as c:
             r = c.execute("SELECT username FROM admin_user WHERE id=1").fetchone()
-        return r["username"] if r else None
+        nm = r["username"] if r else None
+        if nm:
+            _admin_cache["name"] = nm
+            _admin_cache["at"] = now
+        return nm
     return None
+
+
+@web.middleware
+async def gzip_mw(request, handler):
+    """خ6: ضغط gzip للاستجابات النصية الكبيرة — صفحة اللوحة وردود JSON
+    تعود أصغر 4-6 مرات على الاتصالات البطيئة."""
+    resp = await handler(request)
+    try:
+        if "gzip" in request.headers.get("Accept-Encoding", "") and \
+                isinstance(resp, web.Response) and resp.body and \
+                not resp.headers.get("Content-Encoding"):
+            ct = (resp.content_type or "").lower()
+            if ct in ("text/html", "application/json", "text/plain") and \
+                    (resp.content_length or len(resp.body)) > 1024:
+                resp.body = gzip.compress(bytes(resp.body), 6)
+                resp.headers["Content-Encoding"] = "gzip"
+                resp.content_length = len(resp.body)
+    except Exception:
+        pass
+    return resp
 
 
 @web.middleware
@@ -1230,7 +1312,7 @@ async def h_health(request):
 
 
 async def h_setup(request):
-    if admin_exists():
+    if await _run_db(admin_exists):
         raise web.HTTPFound("login")
     return web.Response(body=LOGIN_HTML.replace("__MODE__", "setup").encode("utf-8"),
                         content_type="text/html", charset="utf-8",
@@ -1238,13 +1320,13 @@ async def h_setup(request):
 
 
 async def h_api_setup(request):
-    if admin_exists():
+    if await _run_db(admin_exists):
         return jerr("المالك موجود أصلاً — افتح /login.", 403)
     d = await read_json(request)
     pw = str(d.get("password") or "")
     if len(pw) < 8:
         return jerr("كلمة المرور قصيرة — 8 أحرف على الأقل.")
-    admin_create(str(d.get("username") or "owner").strip()[:40] or "owner", pw)
+    await _run_db(admin_create, str(d.get("username") or "owner").strip()[:40] or "owner", pw)
     audit("setup", None, "أُنشئ حساب المالك", request.remote or "")
     resp = jr({"ok": True})
     resp.set_cookie("panel_session", session_create(), **_cookie_opts(request))
@@ -1252,7 +1334,7 @@ async def h_api_setup(request):
 
 
 async def h_login(request):
-    if not admin_exists():
+    if not await _run_db(admin_exists):
         raise web.HTTPFound("setup")
     return web.Response(body=LOGIN_HTML.replace("__MODE__", "login").encode("utf-8"),
                         content_type="text/html", charset="utf-8",
@@ -1264,7 +1346,7 @@ async def h_api_login(request):
     if _locked(ip):
         return jerr("محاولات كثيرة — انتظر 10 دقائق ثم أعد المحاولة.", 429)
     d = await read_json(request)
-    user = admin_verify(str(d.get("password") or ""))
+    user = await _run_db(admin_verify, str(d.get("password") or ""))
     if not user:
         _fail(ip)
         audit("login_fail", None, "كلمة مرور خاطئة", ip)
@@ -1298,19 +1380,27 @@ async def h_dashboard(request):
                         headers={"Cache-Control": "no-store"})
 
 
+async def _run_db(fn, *a):
+    """خ6: تنفيذ عمليات القاعدة المتزامنة في خيط منفصل حتى لا تسدّ حلقة
+    الأحداث — طلب ثقيل لم يعد يعطل بقية الطلبات أو نبضة keep-alive."""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, lambda: fn(*a))
+
+
 async def h_overview(request):
-    return jr({"ok": True, "overview": overview()})
+    return jr({"ok": True, "overview": await _run_db(overview)})
 
 
 async def h_companies(request):
-    return jr({"ok": True, "companies": companies_list(),
+    cos = await _run_db(companies_list)   # خ6
+    return jr({"ok": True, "companies": cos,
                "catalog": {k: v for k, v in FEATURE_CATALOG.items()},
                "plans": {k: v[0] for k, v in PLANS.items()}})
 
 
 async def h_company_add(request):
     d = await read_json(request)
-    co, err = company_create(d)
+    co, err = await _run_db(company_create, d)
     if err:
         return jerr(err)
     audit("company_create", co["id"], "أُضيفت شركة: " + co["name"], request.remote or "")
@@ -1320,7 +1410,7 @@ async def h_company_add(request):
 async def h_company_edit(request):
     cid = _cid(request)
     d = await read_json(request)
-    co, err = company_edit(cid, d)
+    co, err = await _run_db(company_edit, cid, d)
     if err:
         return jerr(err)
     audit("company_edit", cid, "تعديل بيانات «" + co["name"] + "»", request.remote or "")
@@ -1329,10 +1419,10 @@ async def h_company_edit(request):
 
 async def h_company_delete(request):
     cid = _cid(request)
-    co = company_get(cid)
+    co = await _run_db(company_get, cid)
     if not co:
         return jerr("الشركة غير موجودة.", 404)
-    ok, err = company_delete(cid)
+    ok, err = await _run_db(company_delete, cid)
     if err:
         return jerr(err)
     audit("company_delete", cid, "حُذفت شركة: " + co["name"], request.remote or "")
@@ -1341,22 +1431,23 @@ async def h_company_delete(request):
 
 async def h_company_get(request):
     cid = _cid(request)
-    co = company_get(cid)
+    co = await _run_db(company_get, cid)
     if not co:
         return jerr("الشركة غير موجودة.", 404)
-    loop = asyncio.get_event_loop()
-    eff = await loop.run_in_executor(None, features_effective, cid)
+    eff = await _run_db(features_effective, cid)
+    aud = await _run_db(audit_list, 30, cid)
+    ps = await _run_db(pushes_list, 10)
     return jr({"ok": True, "company": co, "features": eff,
                "subscription": co["subscription"],
-               "audit": audit_list(30, cid),
-               "pushes": [p for p in pushes_list(10) if p["company_id"] == cid]})
+               "audit": aud,
+               "pushes": [p for p in ps if p["company_id"] == cid]})
 
 
 async def h_key_regen(request):
     cid = _cid(request)
-    if not company_get(cid):
+    if not await _run_db(company_get, cid):
         return jerr("الشركة غير موجودة.", 404)
-    k = key_regen(cid)
+    k = await _run_db(key_regen, cid)
     audit("key_regen", cid, "أُعيد توليد مفتاح التكامل", request.remote or "")
     return jr({"ok": True, "integration_key": k})
 
@@ -1364,15 +1455,15 @@ async def h_key_regen(request):
 async def h_features_save(request):
     cid = _cid(request)
     d = await read_json(request)
-    eff, err = features_save(cid, d)
+    eff, err = await _run_db(features_save, cid, d)
     if err:
         return jerr(err)
-    co = company_get(cid)
+    co = await _run_db(company_get, cid)
     audit("features_save", cid, "حُفظت الصلاحيات (" +
           str(len((d.get("features") or {}))) + " مفتاحاً)", request.remote or "")
     out = {"ok": True, "features": eff}
     if d.get("push"):
-        push = await push_company(company_get(cid), request.remote or "")
+        push = await push_company(await _run_db(company_get, cid), request.remote or "")
         out["push"] = {"ok": push["ok"], "method": push["method"], "detail": push["detail"]}
     return jr(out)
 
@@ -1380,21 +1471,21 @@ async def h_features_save(request):
 async def h_subscription_save(request):
     cid = _cid(request)
     d = await read_json(request)
-    sub, err = sub_save(cid, d)
+    sub, err = await _run_db(sub_save, cid, d)
     if err:
         return jerr(err)
     audit("subscription_save", cid, "اشتراك «" + sub["label"] + "» — " + sub["status_label"],
           request.remote or "")
     out = {"ok": True, "subscription": sub}
     if d.get("push"):
-        push = await push_company(company_get(cid), request.remote or "")
+        push = await push_company(await _run_db(company_get, cid), request.remote or "")
         out["push"] = {"ok": push["ok"], "method": push["method"], "detail": push["detail"]}
     return jr(out)
 
 
 async def h_push(request):
     cid = _cid(request)
-    co = company_get(cid)
+    co = await _run_db(company_get, cid)
     if not co:
         return jerr("الشركة غير موجودة.", 404)
     push = await push_company(co, request.remote or "")
@@ -1404,18 +1495,18 @@ async def h_push(request):
 
 async def h_test(request):
     cid = _cid(request)
-    co = company_get(cid)
+    co = await _run_db(company_get, cid)
     if not co:
         return jerr("الشركة غير موجودة.", 404)
     return jr({"ok": True, "result": await test_company(co)})
 
 
 async def h_audit(request):
-    return jr({"ok": True, "audit": audit_list(80)})
+    return jr({"ok": True, "audit": await _run_db(audit_list, 80)})
 
 
 async def h_backup(request):
-    d = backup_dump()
+    d = await _run_db(backup_dump)
     fname = "panel_backup_" + _now_iso().replace(":", "").replace("-", "") + ".json"
     return web.Response(body=json.dumps(d, ensure_ascii=False, indent=1).encode("utf-8"),
                         content_type="application/json", charset="utf-8",
@@ -1426,7 +1517,7 @@ async def h_backup(request):
 async def h_restore(request):
     d = await read_json(request)
     try:
-        n = backup_restore(d)
+        n = await _run_db(backup_restore, d)
     except ValueError as e:
         return jerr(str(e), 400)
     except Exception as e:
@@ -1503,7 +1594,7 @@ async def _stop_keep_alive(app):
 
 
 def build_app():
-    app = web.Application(middlewares=[db_err_mw, auth_mw],
+    app = web.Application(middlewares=[gzip_mw, db_err_mw, auth_mw],
                           client_max_size=2 * 1024 * 1024)  # خ4: أولاً الأخطاء المقروءة
     app.on_startup.append(_start_keep_alive)
     app.on_cleanup.append(_stop_keep_alive)
