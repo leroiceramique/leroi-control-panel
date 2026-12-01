@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """═════════════════════════════════════════════════════════════════
-لوحة تحكم الشركات — الإصدار P3 (ختم 3)
+لوحة تحكم الشركات — الإصدار P7 (ختم 7)
 تطبيق مستقل واحد الملف يديره المالك:
   • الشركات (تطبيقات فرعية): كل شركة = تطبيق خاص بعمالها، بمفتاح تكامل
     ورابط خدمة ورابط قاعدة بيانات اختياري.
@@ -53,6 +53,26 @@
        لم يعد يعطل بقية الطلبات أو نبضة keep-alive.
     6) gzip للاستجابات النصية الكبيرة — الصفحة والـ JSON أصغر 4-6 مرات.
     7) خيارات TCP keepalive على اتصال Postgres — لا يموت بصمت بعد سبات Neon.
+  • خ7 — الجديد في هذا الإصدار (أمان اللوحة من فاحص الإنترنت ومن الاستعادة نفسها):
+    1) قفل الدخول يفهم البروكسي: على Render كل الزوار كانوا يظهرون بعنوان
+       البروكسي نفسه — أي 5 محاولات خاطئة من أي فاحص إنترنت كانت تقفل دخول
+       المالك نفسه 10 دقائق. الآن يُقرأ IP الحقيقي من X-Forwarded-For
+       (العنوان الذي سجّله بروكسي المنصة) فالقفل يعاقب المهاجم وحده.
+    2) إعادة تعيين كلمة المرور: تبويب «الحساب» داخل اللوحة (يطلب الحالية
+       ويُسقط كل الجلسات) + طوارئ نسيان تام: ADMIN_PASSWORD_RESET=1 مع
+       ADMIN_PASSWORD عند إقلاع Render تعيد ضبط كلمة مرور المالك.
+    3) الاستعادة تحافظ على المالك: استعادة نسخة احتياطية قديمة لم تعد تسحب
+       كلمة مرور المالك القديمة من الملف بصمت — كلمة المرور الحالية تبقى
+       كما هي، وحساب المالك يُستورد من النسخة فقط إذا كانت اللوحة بلا مالك.
+    4) وضع التدهور يمنع الكتابة: عند قلوع اللوحة على SQLite المؤقت (تعذر
+       PANEL_DB_URL) تصبح الإضافة/التعديل/الحذف/النسخ/الاستعادة مرفوضة
+       برسالة واضحة — لا بيانات جديدة تُكتب في مكان سيُمسح بالنشر.
+    5) إخفاء الأسرار من رسائل الواجهة: أي رابط (قد يحوي اسم مستخدم وكلمة
+       مرور قاعدة) يظهر في رسالة عطل يُستبدل بـ [رابط-مخفي] قبل العرض.
+    6) رأس الأمان X-Requested-With إلزامي حتى في الدخول والتأسيس، وذاكرة
+       محاولات الدخول تُنظف دورياً بدل النمو بلا حد مع الفاحصين.
+    7) حُذف ذكر الملف الملغى INTEGRATION_BOT_PATCH.py من تبويب الميزات —
+       التكامل مدمج في تطبيق الشركة (v218 وما بعده) بلا أي ملف إضافي.
 الأمان: كلمة مرور المالك PBKDF2-HMAC-SHA256 (200k)، جلسات موقّعة
 HMAC في كوكي HttpOnly، رأس X-Requested-With على كل تعديل.
 التشغيل: PORT=8080 ADMIN_PASSWORD=... python control_panel.py
@@ -85,6 +105,10 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("PANEL_DB") or os.path.join(APP_DIR, "panel_data.db")
 PORT = int(os.environ.get("PORT", "8080"))
 ADMIN_PASSWORD_ENV = os.environ.get("ADMIN_PASSWORD", "").strip()
+# خ7: طوارئ نسيان كلمة المرور — ضبط 1 مع ADMIN_PASSWORD الجديدة عند الإقلاع
+# يعيد ضبط كلمة مرور المالك ويُسقط كل الجلسات. يُحذف المتغير بعد الدخول.
+ADMIN_RESET_PW = os.environ.get("ADMIN_PASSWORD_RESET", "").strip().lower() \
+    in ("1", "true", "yes")
 # خ3: رابط Postgres خارجي دائم (Neon/Supabase/أي postgres). عند ضبطه تصبح
 # كل بيانات اللوحة في قاعدة خارجية لا يمسحها نشر Render ولا سبات الخطة المجانية.
 PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
@@ -92,7 +116,7 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P6 (ختم 6 — سرعة حقيقية: استعلامات مجمّعة + بلا COMMIT فارغ + ذاكرة جلسات + gzip)"
+PANEL_VERSION = "P7 (ختم 7 — IP حقيقي خلف البروكسي + إعادة تعيين كلمة المرور + استعادة بلا مساس بحساب المالك + منع الكتابة في وضع التدهور)"
 
 # خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
 # حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
@@ -557,6 +581,17 @@ def admin_verify(pw):
     return r["username"] if ok else None
 
 
+def admin_set_password(pw):
+    """خ7: إعادة ضبط كلمة مرور المالك الحالي دون تغيير اسمه —
+    تُستخدم في تغيير كلمة المرور من اللوحة وفي طوارئ ADMIN_PASSWORD_RESET."""
+    salt = secrets.token_hex(16)
+    h = _hash_pw(pw, salt, PBKDF2_ITERS)
+    with _conn() as c:
+        c.execute("UPDATE admin_user SET pw_salt=?, pw_hash=?, iterations=? WHERE id=1",
+                  (salt, h, PBKDF2_ITERS))
+        c.commit()
+
+
 def _sign(s):
     return hmac.new(_secret().encode(), s.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -608,6 +643,15 @@ def session_destroy(cookie_val):
     _sess_cache.pop(token, None)   # خ6
 
 
+def sessions_wipe():
+    """خ7: إسقاط كل الجلسات فوراً — بعد تغيير/إعادة تعيين كلمة مرور المالك
+    حتى لا تبقى جلسة مفتوحة في متصفح آخر بنفس الكوكي القديم."""
+    with _conn() as c:
+        c.execute("DELETE FROM sessions")
+        c.commit()
+    _sess_cache.clear()
+
+
 # قفل بسيط ضد التخمين: 5 فشل لكل IP → 10 دقائق
 _login_fails = {}
 
@@ -622,6 +666,11 @@ def _fail(ip):
     f[0] += 1
     f[1] = time.time() + 600 if f[0] >= 5 else 0.0
     _login_fails[ip] = f
+    # خ7: تنظيف دوري — فاحصو الإنترنت يملأون الذاكرة بعناوين بلا حد
+    if len(_login_fails) > 400:
+        now = time.time()
+        for k in [k for k, v in _login_fails.items() if v[1] and v[1] < now]:
+            _login_fails.pop(k, None)
 
 
 def _clear(ip):
@@ -947,9 +996,9 @@ async def push_company(co, ip):
                         sent = True
                         results.append(("http", "قبِلت بوابة الشركة الإعدادات — " + body))
                     else:
-                        results.append(("http", "HTTP " + str(r.status) + ": " + body))
+                        results.append(("http", "HTTP " + str(r.status) + ": " + _scrub(body)))
         except Exception as e:
-            results.append(("http", "تعذر الوصول للخدمة: " + str(e)[:160]))
+            results.append(("http", "تعذر الوصول للخدمة: " + _scrub(str(e)[:160])))
     if not sent and (co.get("db_url") or "").strip():
         try:
             msg = await loop.run_in_executor(
@@ -957,10 +1006,11 @@ async def push_company(co, ip):
             sent = True
             results.append(("db", msg))
         except Exception as e:
-            results.append(("db", "فشل الدفع المباشر للقاعدة: " + str(e)[:160]))
+            results.append(("db", "فشل الدفع المباشر للقاعدة: " + _scrub(str(e)[:160])))
     ok = sent
     method = results[-1][0] if results else "none"
-    detail = " | ".join(m for _, m in results) if results else "لا رابط خدمة ولا رابط قاعدة — أضف أحدهما أولاً."
+    detail = _scrub(" | ".join(m for _, m in results)) if results \
+        else "لا رابط خدمة ولا رابط قاعدة — أضف أحدهما أولاً."
     with _conn() as c:
         c.execute("INSERT INTO push_log (ts, company_id, ok, method, detail) VALUES (?,?,?,?,?)",
                   (_now_iso(), co["id"], 1 if ok else 0, method, detail[:500]))
@@ -989,7 +1039,7 @@ async def test_company(co):
                         out["service"] = {"ok": r.status < 500,
                                           "detail": "الجذر يستجيب (HTTP " + str(r.status) + ") — نقطة /health غير موجودة"}
             except Exception as e:
-                out["service"] = {"ok": False, "detail": "تعذر الوصول: " + str(e)[:140]}
+                out["service"] = {"ok": False, "detail": _scrub("تعذر الوصول: " + str(e)[:140])}
     else:
         out["service"] = {"ok": None, "detail": "لا رابط خدمة محفوظ"}
     dbu = (co.get("db_url") or "").strip()
@@ -998,7 +1048,7 @@ async def test_company(co):
             msg = await loop.run_in_executor(None, _db_test_sync, dbu)
             out["db"] = {"ok": True, "detail": msg}
         except Exception as e:
-            out["db"] = {"ok": False, "detail": "فشل الاتصال: " + str(e)[:140]}
+            out["db"] = {"ok": False, "detail": _scrub("فشل الاتصال: " + str(e)[:140])}
     else:
         out["db"] = {"ok": None, "detail": "لا رابط قاعدة محفوظ (اختياري)"}
     audit("connection_test", co["id"], json.dumps({k: v["ok"] for k, v in out.items()},
@@ -1115,17 +1165,24 @@ def backup_restore(d):
     pushes = [p for p in (d.get("push_log") or []) if isinstance(p, dict)][-300:]
     admin = (d.get("admin_user") or [])[:1]
     with _conn() as c:
-        for t in ("push_log", "audit_log", "subscriptions", "company_features", "companies",
-                  "admin_user"):
+        # خ7: المالك الحالي لا يُسحب من النسخة — استعادة نسخة قديمة لم تعد
+        # تغيّر كلمة مرور المالك بصمت. حساب المالك يُستورد من النسخة فقط
+        # إذا كانت اللوحة الحالية بلا مالك (إقلاع جديد / قاعدة جديدة).
+        have_owner = c.execute("SELECT 1 FROM admin_user WHERE id=1").fetchone() is not None
+        restore_admin = (not have_owner and admin and admin[0].get("username")
+                         and admin[0].get("pw_salt") and admin[0].get("pw_hash"))
+        for t in ("push_log", "audit_log", "subscriptions", "company_features", "companies"):
             c.execute("DELETE FROM " + t)
-        if admin and admin[0].get("username"):
-            a = admin[0]
-            c.execute("INSERT INTO admin_user (id, username, pw_salt, pw_hash, iterations, "
-                      "created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                      (1, str(a["username"])[:40], str(a.get("pw_salt") or ""),
-                       str(a.get("pw_hash") or ""),
-                       int(a.get("iterations") or PBKDF2_ITERS),
-                       str(a.get("created_at") or _now_iso())))
+        if not have_owner:
+            c.execute("DELETE FROM admin_user")
+            if restore_admin:
+                a = admin[0]
+                c.execute("INSERT INTO admin_user (id, username, pw_salt, pw_hash, iterations, "
+                          "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                          (1, str(a["username"])[:40], str(a.get("pw_salt") or ""),
+                           str(a.get("pw_hash") or ""),
+                           int(a.get("iterations") or PBKDF2_ITERS),
+                           str(a.get("created_at") or _now_iso())))
         for co in cos:
             c.execute("INSERT INTO companies (id, name, contact, service_url, db_url, "
                       "integration_key, status, notes, created_at) "
@@ -1171,7 +1228,7 @@ def backup_restore(d):
                 c.execute("SELECT setval(pg_get_serial_sequence(%s, 'id'), "
                           "COALESCE((SELECT MAX(id) FROM " + t + "), 1))", (t,))
         c.commit()
-    return len(cos)
+    return len(cos), have_owner   # خ7: العدد + هل حُفظ على مالك اللوحة الحالي
 
 
 # ═══════════════ الجلسة والوسيط ═══════════════
@@ -1234,7 +1291,7 @@ async def db_err_mw(request, handler):
         raise
     except Exception as e:
         log.exception("عطل في %s %s", request.method, request.path)
-        short = str(e) or type(e).__name__
+        short = _scrub(str(e) or type(e).__name__)   # خ7: لا روابط قاعدة في الواجهة
         status = 503 if isinstance(e, RuntimeError) else 500
         if "/api/" in request.path:
             return jr({"ok": False, "error": "عطل من الخادم: " + short,
@@ -1278,7 +1335,7 @@ def jr(data, status=200):
 
 
 def jerr(msg, status=400):
-    return jr({"ok": False, "error": msg}, status)
+    return jr({"ok": False, "error": _scrub(msg)}, status)
 
 
 async def read_json(request):
@@ -1289,11 +1346,46 @@ async def read_json(request):
         return {}
 
 
+def _degraded_guard():
+    """خ7: في وضع التدهور (اللوحة قلعت على SQLite مؤقت لأن PANEL_DB_URL لم
+    يستجب عند الإقلاع) كل الكتابة معطلة — أي شركة تُضاف الآن تُمسح بأول
+    إعادة نشر ولا تُرحَّل تلقائياً. رفض صريح برسالة واضحة بدل ضياع صامت."""
+    if _db_status.get("degraded"):
+        return jerr("اللوحة تعمل الآن على تخزين مؤقت لأن رابط القاعدة الدائمة "
+                    "(PANEL_DB_URL) لم يستجب عند الإقلاع — أي إضافة أو تعديل سيضيع "
+                    "عند أول إعادة نشر. صحّح الرابط في Render ← Environment ثم أعد "
+                    "النشر، وستعود الكتابة للعمل تلقائياً.", 503)
+    return None
+
+
 def _cid(request):
     try:
         return int(request.match_info.get("cid", ""))
     except (TypeError, ValueError):
         return None
+
+
+def _client_ip(request):
+    """خ7: IP الحقيقي خلف بروكسي Render — request.remote كان يعيد عنوان
+    البروكسي نفسه لكل الزوار، فكانت 5 محاولات خاطئة من أي فاحص تقفل دخول
+    المالك نفسه. آخر عنوان في X-Forwarded-For هو ما سجّله بروكسي المنصة
+    (العميل لا يستطيع تزوير موضته لأن البروكسي يضيف عنوانه في النهاية)."""
+    fwd = (request.headers.get("X-Forwarded-For") or "").strip()
+    if fwd:
+        parts = [p.strip() for p in fwd.split(",") if p.strip()]
+        if parts:
+            return parts[-1][:64]
+    return (request.remote or "")[:64]
+
+
+# خ7: أي رابط في رسالة خطأ (قد يحوي اسم مستخدم وكلمة مرور قاعدة) يُخفى
+# قبل عرضه في الواجهة — الرسائل المؤلفة («يبدأ بـ http:// أو https://»)
+# لا يتناها النمط لأن ما بعد // فيها فراغ. (الاسم غير _DSN_RE — ذاك
+# لتعبير تحليل روابط القاعدة أعلاه.)
+_URL_HIDE_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s|\"'<>]+")
+
+def _scrub(s):
+    return _URL_HIDE_RE.sub("[رابط-مخفي]", str(s))
 
 
 # ═══════════════ المسارات ═══════════════
@@ -1320,6 +1412,8 @@ async def h_setup(request):
 
 
 async def h_api_setup(request):
+    if request.headers.get("X-Requested-With") != "fetch":   # خ7: مثل باقي نقاط التعديل
+        return jerr("طلب مرفوض — رأس الأمان مفقود.", 403)
     if await _run_db(admin_exists):
         return jerr("المالك موجود أصلاً — افتح /login.", 403)
     d = await read_json(request)
@@ -1327,7 +1421,7 @@ async def h_api_setup(request):
     if len(pw) < 8:
         return jerr("كلمة المرور قصيرة — 8 أحرف على الأقل.")
     await _run_db(admin_create, str(d.get("username") or "owner").strip()[:40] or "owner", pw)
-    audit("setup", None, "أُنشئ حساب المالك", request.remote or "")
+    audit("setup", None, "أُنشئ حساب المالك", _client_ip(request))
     resp = jr({"ok": True})
     resp.set_cookie("panel_session", session_create(), **_cookie_opts(request))
     return resp
@@ -1342,7 +1436,9 @@ async def h_login(request):
 
 
 async def h_api_login(request):
-    ip = request.remote or ""
+    if request.headers.get("X-Requested-With") != "fetch":   # خ7: حماية التسجيل مثل بقية النقاط
+        return jerr("طلب مرفوض — رأس الأمان مفقود.", 403)
+    ip = _client_ip(request)
     if _locked(ip):
         return jerr("محاولات كثيرة — انتظر 10 دقائق ثم أعد المحاولة.", 429)
     d = await read_json(request)
@@ -1360,9 +1456,31 @@ async def h_api_login(request):
 
 async def h_api_logout(request):
     session_destroy(request.cookies.get("panel_session", ""))
-    audit("logout", None, "خروج", request.remote or "")
+    audit("logout", None, "خروج", _client_ip(request))
     resp = jr({"ok": True})
     resp.del_cookie("panel_session", path="/")
+    return resp
+
+
+async def h_api_password(request):
+    """خ7: تغيير كلمة مرور المالك من تبويب «الحساب» — يطلب الحالية، وعند
+    النجاح يُسقط كل الجلسات المفتوحة في كل المتصفحات ويمنح جلسة جديدة."""
+    g = _degraded_guard()
+    if g:
+        return g
+    d = await read_json(request)
+    user = await _run_db(admin_verify, str(d.get("current") or ""))
+    if not user:
+        return jerr("كلمة المرور الحالية غير صحيحة.", 401)
+    new = str(d.get("new") or "")
+    if len(new) < 8:
+        return jerr("كلمة المرور الجديدة قصيرة — 8 أحرف على الأقل.")
+    await _run_db(admin_set_password, new)
+    await _run_db(sessions_wipe)
+    audit("password_change", None, "غُيّرت كلمة مرور المالك — أُسقطت كل الجلسات القديمة",
+          _client_ip(request))
+    resp = jr({"ok": True})
+    resp.set_cookie("panel_session", await _run_db(session_create), **_cookie_opts(request))
     return resp
 
 
@@ -1399,25 +1517,34 @@ async def h_companies(request):
 
 
 async def h_company_add(request):
+    g = _degraded_guard()
+    if g:
+        return g
     d = await read_json(request)
     co, err = await _run_db(company_create, d)
     if err:
         return jerr(err)
-    audit("company_create", co["id"], "أُضيفت شركة: " + co["name"], request.remote or "")
+    audit("company_create", co["id"], "أُضيفت شركة: " + co["name"], _client_ip(request))
     return jr({"ok": True, "company": co})
 
 
 async def h_company_edit(request):
+    g = _degraded_guard()
+    if g:
+        return g
     cid = _cid(request)
     d = await read_json(request)
     co, err = await _run_db(company_edit, cid, d)
     if err:
         return jerr(err)
-    audit("company_edit", cid, "تعديل بيانات «" + co["name"] + "»", request.remote or "")
+    audit("company_edit", cid, "تعديل بيانات «" + co["name"] + "»", _client_ip(request))
     return jr({"ok": True, "company": co})
 
 
 async def h_company_delete(request):
+    g = _degraded_guard()
+    if g:
+        return g
     cid = _cid(request)
     co = await _run_db(company_get, cid)
     if not co:
@@ -1425,7 +1552,7 @@ async def h_company_delete(request):
     ok, err = await _run_db(company_delete, cid)
     if err:
         return jerr(err)
-    audit("company_delete", cid, "حُذفت شركة: " + co["name"], request.remote or "")
+    audit("company_delete", cid, "حُذفت شركة: " + co["name"], _client_ip(request))
     return jr({"ok": True})
 
 
@@ -1444,15 +1571,21 @@ async def h_company_get(request):
 
 
 async def h_key_regen(request):
+    g = _degraded_guard()
+    if g:
+        return g
     cid = _cid(request)
     if not await _run_db(company_get, cid):
         return jerr("الشركة غير موجودة.", 404)
     k = await _run_db(key_regen, cid)
-    audit("key_regen", cid, "أُعيد توليد مفتاح التكامل", request.remote or "")
+    audit("key_regen", cid, "أُعيد توليد مفتاح التكامل", _client_ip(request))
     return jr({"ok": True, "integration_key": k})
 
 
 async def h_features_save(request):
+    g = _degraded_guard()
+    if g:
+        return g
     cid = _cid(request)
     d = await read_json(request)
     eff, err = await _run_db(features_save, cid, d)
@@ -1460,40 +1593,49 @@ async def h_features_save(request):
         return jerr(err)
     co = await _run_db(company_get, cid)
     audit("features_save", cid, "حُفظت الصلاحيات (" +
-          str(len((d.get("features") or {}))) + " مفتاحاً)", request.remote or "")
+          str(len((d.get("features") or {}))) + " مفتاحاً)", _client_ip(request))
     out = {"ok": True, "features": eff}
     if d.get("push"):
-        push = await push_company(await _run_db(company_get, cid), request.remote or "")
+        push = await push_company(await _run_db(company_get, cid), _client_ip(request))
         out["push"] = {"ok": push["ok"], "method": push["method"], "detail": push["detail"]}
     return jr(out)
 
 
 async def h_subscription_save(request):
+    g = _degraded_guard()
+    if g:
+        return g
     cid = _cid(request)
     d = await read_json(request)
     sub, err = await _run_db(sub_save, cid, d)
     if err:
         return jerr(err)
     audit("subscription_save", cid, "اشتراك «" + sub["label"] + "» — " + sub["status_label"],
-          request.remote or "")
+          _client_ip(request))
     out = {"ok": True, "subscription": sub}
     if d.get("push"):
-        push = await push_company(await _run_db(company_get, cid), request.remote or "")
+        push = await push_company(await _run_db(company_get, cid), _client_ip(request))
         out["push"] = {"ok": push["ok"], "method": push["method"], "detail": push["detail"]}
     return jr(out)
 
 
 async def h_push(request):
+    g = _degraded_guard()
+    if g:
+        return g
     cid = _cid(request)
     co = await _run_db(company_get, cid)
     if not co:
         return jerr("الشركة غير موجودة.", 404)
-    push = await push_company(co, request.remote or "")
+    push = await push_company(co, _client_ip(request))
     return jr({"ok": True, "push": {"ok": push["ok"], "method": push["method"],
                                     "detail": push["detail"]}})
 
 
 async def h_test(request):
+    g = _degraded_guard()
+    if g:
+        return g
     cid = _cid(request)
     co = await _run_db(company_get, cid)
     if not co:
@@ -1506,6 +1648,9 @@ async def h_audit(request):
 
 
 async def h_backup(request):
+    g = _degraded_guard()
+    if g:
+        return g
     d = await _run_db(backup_dump)
     fname = "panel_backup_" + _now_iso().replace(":", "").replace("-", "") + ".json"
     return web.Response(body=json.dumps(d, ensure_ascii=False, indent=1).encode("utf-8"),
@@ -1515,16 +1660,20 @@ async def h_backup(request):
 
 
 async def h_restore(request):
+    g = _degraded_guard()
+    if g:
+        return g
     d = await read_json(request)
     try:
-        n = await _run_db(backup_restore, d)
+        n, owner_kept = await _run_db(backup_restore, d)
     except ValueError as e:
         return jerr(str(e), 400)
     except Exception as e:
         return jerr("فشل الاستعادة — الملف غير متوافق: " + str(e)[:160], 400)
-    audit("restore", None, "استُعيدت نسخة احتياطية — " + str(n) + " شركة",
-          request.remote or "")
-    return jr({"ok": True, "companies": n})
+    audit("restore", None, "استُعيدت نسخة احتياطية — " + str(n) + " شركة"
+          + (" (كلمة مرور المالك الحالية بقيت كما هي)" if owner_kept else ""),
+          _client_ip(request))
+    return jr({"ok": True, "companies": n, "owner_kept": owner_kept})
 
 
 # ═══════════════ خ5: إبقاء الخدمة صاهية keep-alive ═══════════════
@@ -1613,6 +1762,7 @@ def build_app():
     _route("GET", "/", h_dashboard)            # يُسجّل أيضاً /companies/
     _route("GET", "/api/me", h_api_me)
     _route("POST", "/api/logout", h_api_logout)
+    _route("POST", "/api/password", h_api_password)
     _route("GET", "/api/overview", h_overview)
     _route("GET", "/api/companies", h_companies)
     _route("POST", "/api/companies", h_company_add)
@@ -1859,6 +2009,7 @@ label.f { display:block; font-size:12.5px; color:var(--mut); margin:10px 0 6px; 
       <button class="navbtn on" data-view="overview">📊 نظرة عامة</button>
       <button class="navbtn" data-view="companies">🏢 الشركات</button>
       <button class="navbtn" data-view="audit">🗒️ سجل النشاط</button>
+      <button class="navbtn" data-view="account">👤 الحساب</button>
     </nav>
     <div class="sidefoot">
       <span>👤 <span id="meName">…</span></span>
@@ -1902,7 +2053,8 @@ var ACTION = { company_create:"إضافة شركة", company_edit:"تعديل ش
   subscription_save:"حفظ الاشتراك", push_ok:"دفع ناجح", push_fail:"فشل دفع",
   connection_test:"فحص اتصال", key_regen:"إعادة توليد المفتاح",
   login_ok:"دخول المالك", login_fail:"محاولة دخول فاشلة", logout:"خروج",
-  setup:"تأسيس اللوحة", restore:"استعادة نسخة احتياطية" };
+  setup:"تأسيس اللوحة", restore:"استعادة نسخة احتياطية",
+  password_change:"تغيير كلمة المرور", password_reset:"إعادة تعيين كلمة المرور" };
 function actionLabel(a){ return ACTION[a] || a; }
 function subBadge(s){
   if (!s || !s.plan) return '<span class="badge bg-gray">بلا اشتراك</span>';
@@ -2087,8 +2239,8 @@ function tabFeatures(){
   var f = S.cur.features;
   var h = '<div class="note">📌 ما تضبطه هنا <b>يُدفع فعلياً</b> إلى تطبيق الشركة عبر بوابة التكامل '
     + '(<span dir="ltr">/api/integration/config</span>) أو كتابةً في قاعدة الشركة. '
-    + 'تطبيق الشركة يطبّقها بعد إضافة الملف المرفق <b dir="ltr">INTEGRATION_BOT_PATCH.py</b> إلى bot.py الخاص به. '
-    + 'الدفع يظهر النتيجة الحقيقية — نجح أو فشل ولماذا.</div>';
+    + 'التكامل <b>مدمج داخل تطبيق الشركة</b> (الإصدار v218 وما بعده) — لا حاجة لأي ملف إضافي، '
+    + 'والدفع يظهر النتيجة الحقيقية: نجح أو فشل ولماذا.</div>';
   Object.keys(f).forEach(function(k){
     var x = f[k];
     var ctrl;
@@ -2300,9 +2452,43 @@ async function loadAudit(){
       var txt = await f.text();
       var r = await api("/api/restore", { method: "POST",
         headers: { "Content-Type": "application/json" }, body: txt });
-      toast("استُعيدت النسخة — " + r.companies + " شركة ✅");
+      toast("استُعيدت النسخة — " + r.companies + " شركة ✅"
+            + (r.owner_kept ? " — كلمة مرورك الحالية بقيت كما هي" : ""));
       loadAudit();
     } catch(e) { toast(e.message, false); }
+  });
+}
+
+/* ── حساب المالك (خ7) ── */
+function loadAccount(){
+  var main = $("#main");
+  var h = '<h2 class="page">الحساب والأمان</h2><p class="psub">كلمة مرور المالك — التغيير الناجح يُسقط كل الجلسات المفتوحة فوراً</p>'
+    + '<div class="sec" style="max-width:540px">'
+    + '<h3>🔑 تغيير كلمة المرور</h3>'
+    + '<label class="f">كلمة المرور الحالية</label><input class="in" id="pwCur" type="password" autocomplete="current-password">'
+    + '<label class="f">كلمة المرور الجديدة (8 أحرف على الأقل)</label><input class="in" id="pwNew" type="password" autocomplete="new-password">'
+    + '<label class="f">تأكيد الجديدة</label><input class="in" id="pwNew2" type="password" autocomplete="new-password">'
+    + '<div class="btnrow" style="margin-top:14px"><button class="btn pri" id="btnPwSave">💾 تغيير كلمة المرور</button></div>'
+    + '</div>'
+    + '<div class="sec" style="max-width:540px"><h3>🚨 نسيان كلمة المرور تماماً؟</h3>'
+    + '<div class="note" style="margin-bottom:0">في Render: خدمة اللوحة ← <b>Environment</b> ← أضف '
+    + '<span dir="ltr">ADMIN_PASSWORD_RESET=1</span> وتأكد أن <span dir="ltr">ADMIN_PASSWORD</span> '
+    + '= الكلمة الجديدة (8+ أحرف) ← <b>Save</b>. يعاد ضبط كلمة المرور عند الإقلاع وتُسقط كل الجلسات '
+    + 'القديمة — ثم <b>احذف متغير ADMIN_PASSWORD_RESET</b> بعد الدخول حتى لا يتكرر الضبط في كل تشغيل.</div>'
+    + '</div>';
+  main.innerHTML = h;
+  $("#btnPwSave").addEventListener("click", async function(){
+    var b = $("#btnPwSave"); b.disabled = true;
+    var old = b.textContent; b.textContent = "…";
+    try {
+      if (!$("#pwCur").value) throw new Error("اكتب كلمة المرور الحالية.");
+      if ($("#pwNew").value !== $("#pwNew2").value) throw new Error("التأكيد لا يطابق كلمة المرور الجديدة.");
+      await api("/api/password", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current: $("#pwCur").value, new: $("#pwNew").value }) });
+      toast("غُيّرت كلمة المرور — كل الجلسات الأخرى أُسقطت ✅");
+      setTimeout(function(){ location.href = _pbase() + "/login"; }, 1200);
+    } catch(e) { toast(e.message, false); }
+    finally { b.disabled = false; b.textContent = old; }
   });
 }
 
@@ -2313,6 +2499,7 @@ function nav(view){
   });
   if (view === "overview") loadOverview().catch(function(e){ toast(e.message, false); });
   else if (view === "companies") loadCompanies().catch(function(e){ toast(e.message, false); });
+  else if (view === "account") loadAccount();
   else loadAudit().catch(function(e){ toast(e.message, false); });
 }
 document.querySelectorAll(".navbtn").forEach(function(b){
@@ -2330,11 +2517,14 @@ document.addEventListener("DOMContentLoaded", async function(){
     var me = await api("/api/me");
     $("#meName").textContent = me.username;
     $("#ver").textContent = me.version;
-    if (me.db_ok === false || me.degraded === true) {           // خ4: شريط تحذير حالة القاعدة أعلى اللوحة
+    if (me.db_ok === false || me.degraded === true) {           // خ4/خ7: شريط تحذير حالة القاعدة أعلى اللوحة
       var w = $("#dbwarn");
       w.hidden = false;
-      w.textContent = "قاعدة اللوحة غير موصولة أو التخزين مؤقت — البيانات تُمسح بالنشر حتى يُصلح PANEL_DB_URL. السبب: "
-                      + (me.db_error || "غير معروف");
+      w.textContent = me.degraded
+        ? "⚠️ قاعدة اللوحة غير موصولة — تعمل اللوحة على تخزين مؤقت تُمسح بياناته بأول إعادة نشر، وكل عمليات الإضافة والتعديل والاستعادة معطّلة الآن حمايةً من ضياع البيانات. صحّح PANEL_DB_URL في Render ثم أعد النشر. السبب: "
+          + (me.db_error || "غير معروف")
+        : "قاعدة اللوحة غير موصولة — البيانات تُمسح بالنشر حتى يُصلح PANEL_DB_URL. السبب: "
+          + (me.db_error || "غير معروف");
     }
     nav("overview");
   } catch(e) { toast(e.message, false); }
@@ -2357,6 +2547,20 @@ def main():
                         "أضف متغير البيئة PANEL_DB_URL (رابط Postgres مجاني مثل Neon أو Supabase) "
                         "ليصبح تخزين اللوحة دائماً — الخطوات في README.md.")
     init_db()
+    # خ7: طوارئ نسيان كلمة المرور — ADMIN_PASSWORD_RESET=1 مع ADMIN_PASSWORD
+    # الجديدة يعيد ضبط كلمة مرور المالك ويُسقط كل الجلسات عند الإقلاع.
+    if ADMIN_RESET_PW:
+        if len(ADMIN_PASSWORD_ENV) < 8:
+            log.warning("ADMIN_PASSWORD_RESET مفعّل لكن ADMIN_PASSWORD أقصر من 8 أحرف — تم التجاهل.")
+        elif admin_exists():
+            admin_set_password(ADMIN_PASSWORD_ENV)
+            sessions_wipe()
+            audit("password_reset", None, "أُعيدت تعيين كلمة مرور المالك عبر ADMIN_PASSWORD_RESET", "")
+            log.warning("خ7: أُعيدت تعيين كلمة مرور المالك (ADMIN_PASSWORD_RESET=1) — "
+                        "أُسقطت كل الجلسات القديمة. احذف متغير ADMIN_PASSWORD_RESET بعد الدخول.")
+        else:
+            admin_create("owner", ADMIN_PASSWORD_ENV)
+            log.info("أُنشئ المالك من ADMIN_PASSWORD (مع ADMIN_PASSWORD_RESET).")
     print("فحص القاعدة عند الإقلاع:", "سليم" if _db_status.get("ok")
           else "⚠️ " + str(_db_status.get("error") or "غير معروفة"))
     print("الوضع الأول:", "setup" if not admin_exists() else "login")
