@@ -92,6 +92,24 @@
        بدل دوّامة أبدية — في فتح التفاصيل وكل استدعاءات اللوحة.
     5) لا فرض sslmode=require على قواعد localhost/IP مباشر — قواعد
        الشبكة الداخلية بلا SSL تعمل الآن، والقواعد السحابية كما هي.
+  • خ9 — الجديد في هذا الإصدار (لقطة 2026-12-01: «column "company_id"
+    does not exist» عند فتح تفاصيل الشركة + توجيه المالك: التحكم الفعلي
+    في تطبيقات الشركات والدفع يدوي فقط):
+    1) ترحيل تلقائي للمخطط عند كل إقلاع بPostgres: جدول قاعدة Neon
+       الحية أُنشئ بنسخة أقدم من المخطط فبقي بلا عمود company_id في
+       audit_log — CREATE TABLE IF NOT EXISTS لا يعدّل جدولاً موجوداً —
+       ففشلت كل كتابات السجل صامتة منذ البداية («لا أحداث بعد») وفتح
+       التفاصيل يخطئ. الآن تُقارن أعمدة كل جدول بالمخطط المعتمد ويُضاف
+       الناقص تلقائياً (ALTER TABLE ADD COLUMN) — علاج نهائي ذاتي لأي
+       انحراف مخطط مستقبلي بلا تدخل يدوي ولا SQL يدوي.
+    2) التحكم الفعلي بتنفيذ: حمولة الدفع تحمل company_status — تطبيق
+       الشركة (خ9) يمنع كل واجهاته عند «موقوف» برسالة واضحة، ويقيّد
+       الميزات الثلاث عشرة فعلياً حسب مساراتها، ويطبّق الحدود الرقمية
+       (max_workers/max_products) — الإيقاف والتشغيل زرا اللوحة نفسهما.
+    3) الدفع يدوي فقط: الواجهة تذكّر فقط بوجوب الدفع قبل انتهاء
+       الصلاحية (بانر ذهبي في تطبيق الشركة، وشاشة إيقاف عند التوقف
+       اليدوي من اللوحة) — لا بوابات مالية ولا إيقاف تلقائي عند
+       انتهاء الاشتراك، وصار نص تبويب الاشتراك يقول ذلك صراحة.
 الأمان: كلمة مرور المالك PBKDF2-HMAC-SHA256 (200k)، جلسات موقّعة
 HMAC في كوكي HttpOnly، رأس X-Requested-With على كل تعديل.
 التشغيل: PORT=8080 ADMIN_PASSWORD=... python control_panel.py
@@ -135,7 +153,7 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P8 (ختم 8 — علاج تجمّد تفاصيل الشركة: مهلة قاعدة 12 ثانية + استعادة ذاتية من الاتصال الميت + مهلة واجهة وزر إعادة محاولة + استعلام تفاصيل مجمّع)"
+PANEL_VERSION = "P9 (ختم 9 — ترحيل تلقائي لمخطط القاعدة علاجاً لعطل التفاصيل + تحكم فعلي بإيقاف/تشغيل/تقييد تطبيق الشركة + تذكير اشتراك فقط بلا أي دفع إلزامي)"
 
 # خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
 # حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
@@ -537,6 +555,45 @@ def _secret():
         return s
 
 
+# خ9: الأعمدة المضافة للمخطط بعد أن أُنشئت قواعد حية بإصدارات أقدم —
+# تُضاف تلقائياً عند الإقلاع (ALTER TABLE ADD COLUMN). الأعمدة NOT NULL
+# بلا افتراضيات أساسية في كل نسخة فلا حاجة لترحيلها.
+_PG_MIGRABLE = {
+    "companies": [("contact", "TEXT DEFAULT ''"), ("service_url", "TEXT DEFAULT ''"),
+                  ("db_url", "TEXT DEFAULT ''"),
+                  ("status", "TEXT NOT NULL DEFAULT 'active'"),
+                  ("notes", "TEXT DEFAULT ''")],
+    "subscriptions": [("price", "REAL DEFAULT 0"), ("start_date", "TEXT DEFAULT ''"),
+                      ("end_date", "TEXT DEFAULT ''"), ("note", "TEXT DEFAULT ''")],
+    "audit_log": [("company_id", "INTEGER"), ("details", "TEXT DEFAULT ''"),
+                  ("ip", "TEXT DEFAULT ''")],
+    "push_log": [("company_id", "INTEGER"), ("method", "TEXT DEFAULT ''"),
+                 ("detail", "TEXT DEFAULT ''")],
+}
+
+
+def _pg_migrate_schema():
+    """خ9: ترحيل تلقائي للمخطط — هذا سبب عطل تفاصيل الشركة في اللقطة
+    (2026-12-01: column "company_id" does not exist): جدول قاعدة Neon
+    الحية أُنشئ بنسخة أقدم من PG_SCHEMA وكان بلا عمود company_id، وCREATE
+    TABLE IF NOT EXISTS لا يعدّل جدولاً موجوداً فبقي عتيقاً — كل كتابات
+    السجل كانت تفشل صامتة منذ البداية وفتح التفاصيل يخطئ. نقارن أعمدة كل
+    جدول بالمخطط المعتمد ونضيف الناقص تلقائياً — إصلاح نهائي ذاتي لأي
+    انحراف مخطط مستقبلي بلا تدخل يدوي."""
+    with _conn() as c:
+        for tname, cols in _PG_MIGRABLE.items():
+            have = {r["column_name"] for r in c.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = ?",
+                (tname,)).fetchall()}
+            if not have:
+                continue   # الجدول غير موجود أصلاً — سينشأ كاملاً من PG_SCHEMA
+            for col, decl in cols:
+                if col not in have:
+                    log.warning("[MIGRATE] جدول %s بلا عمود %s — أُضيف تلقائياً", tname, col)
+                    c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tname, col, decl))
+
+
 def init_db():
     global USE_PG
     if USE_PG:
@@ -553,6 +610,12 @@ def init_db():
         c.executescript(PG_SCHEMA if USE_PG else SQLITE_SCHEMA)
         c.execute("DELETE FROM sessions WHERE expires_at < ?", (_now_iso(),))
         c.commit()
+    if USE_PG:
+        try:
+            _pg_migrate_schema()   # خ9: علاج انحراف المخطط نهائياً وبلا تدخل
+        except Exception:
+            log.exception("فشل الترحيل التلقائي للمخطط — اللوحة تعمل والأعمدة "
+                          "الناقصة ستظهر في نقاطها بقراءة الواجهة المحدّثة")
     _mark_db(True)
     if ADMIN_PASSWORD_ENV and not admin_exists():
         admin_create("owner", ADMIN_PASSWORD_ENV)
@@ -986,11 +1049,14 @@ def sub_view(sub):
 
 
 def build_payload(co):
-    """حمولة الدفع: صلاحيات الشركة + نسخة اشتراكها — التطبيق يطبّقها حرفياً."""
+    """حمولة الدفع (خ9): حالة الشركة + صلاحياتها + نسخة اشتراكها — تطبيق
+    الشركة ينفّذ الإيقاف/التقييد فعلياً ويعرض تذكير الاشتراك فقط (تذكير
+    بوجوب الدفع اليدوي لمزود الخدمة — لا إيقاف تلقائي ولا بوابة دفع)."""
     eff = features_effective(co["id"])
     feats = {k: (v["value"] if v["kind"] == "bool" else int(v["value"]))
              for k, v in eff.items()}
     return {"version": PANEL_VERSION, "pushed_at": _now_iso(),
+            "company_status": co.get("status") or "active",
             "features": feats,
             "subscription": {k: co["subscription"][k] for k in
                              ("plan", "label", "status", "status_label", "days",
@@ -2365,7 +2431,8 @@ function tabSubscription(){
   Object.keys(plans).forEach(function(k){ opts += '<option value="' + k + '"' + (s.plan === k ? " selected" : "") + '>' + esc(plans[k]) + '</option>'; });
   if (!s.plan) opts = '<option value="" selected>— اختر خطة —</option>' + opts;
   var h = '<div class="note">حالة الاشتراك تُحسب <b>حياً</b> عند كل قراءة، وتُدفع نسخة منها مع الإعدادات '
-    + 'ليُطفئ التطبيق الميزات المدفوعة عند انتهاء الاشتراك.</div>'
+    + 'ليظهر في تطبيق الشركة <b>تذكير فقط</b> بوجوب الدفع قبل انتهاء الصلاحية — '
+    + 'الدفع يدوي خارج النظام ولا حواجز دفع إطلاقاً، والإيقاف قرار يدوي من هنا (زر الموقوف في الإعدادات).</div>'
     + '<div style="margin-bottom:12px">' + subBadge(s) + ' <b style="font-size:14px">' + daysText(s.days) + '</b></div>'
     + '<label class="f">الخطة</label><select class="in" id="sPlan">' + opts + '</select>'
     + '<label class="f">السعر (دج — 0 = مجاني)</label><input class="in" id="sPrice" type="number" min="0" step="0.01" value="' + (s.price || 0) + '">'
