@@ -73,6 +73,25 @@
        محاولات الدخول تُنظف دورياً بدل النمو بلا حد مع الفاحصين.
     7) حُذف ذكر الملف الملغى INTEGRATION_BOT_PATCH.py من تبويب الميزات —
        التكامل مدمج في تطبيق الشركة (v218 وما بعده) بلا أي ملف إضافي.
+  • خ8 — الجديد في هذا الإصدار (علاج تجمّد «جارِ التحميل…» عند فتح تفاصيل
+    الشركة — بلاغ فيديو 2026-12-01: الشاشة تبقى بلا استجابة بينما بقية
+    التبويبات تعمل):
+    1) مهلة قاعدة حقيقية: statement_timeout=12 ثانية وlock_timeout=4
+       ثوانٍ على كل اتصال Postgres — كان الاستعلام على اتصال مات بصمت
+       (سبات Neon أو انقطاع شبكة صامت) يبقى معلقاً دقائق طويلة وهو حاصل
+       على قفل الاتصال المشترك _pg_lock، فتقف اللوحة كلها والشاشة على
+       «جارِ التحميل…» إلى الأبد.
+    2) استعادة ذاتية: يُلغى الاستعلام المعلق بعد 12 ثانية، يستعيد الكود
+       اتصالاً جديداً ويعيد المحاولة مرة واحدة تلقائياً — وإلا رسالة عطل
+       مقروءة بدل تعليق أبدي.
+    3) تفاصيل الشركة استعلام مجمّع واحد (كانت تفتح قفل الاتصال المشترك
+       وتغلقه 4 مرات متتالية: الشركة + الميزات + سجلها + دفعاتها) —
+       أسرع وأقل تعرضاً للتزاحم مع خيوط audit ونبضة keep-alive.
+    4) مهلة واجهة 35 ثانية (AbortController) + تنبيه مبكر بعد 8 ثوانٍ
+       أن الشبكة بطيئة وما زلنا ننتظر + شاشة خطأ فيها زر «أعد المحاولة»
+       بدل دوّامة أبدية — في فتح التفاصيل وكل استدعاءات اللوحة.
+    5) لا فرض sslmode=require على قواعد localhost/IP مباشر — قواعد
+       الشبكة الداخلية بلا SSL تعمل الآن، والقواعد السحابية كما هي.
 الأمان: كلمة مرور المالك PBKDF2-HMAC-SHA256 (200k)، جلسات موقّعة
 HMAC في كوكي HttpOnly، رأس X-Requested-With على كل تعديل.
 التشغيل: PORT=8080 ADMIN_PASSWORD=... python control_panel.py
@@ -116,7 +135,7 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P7 (ختم 7 — IP حقيقي خلف البروكسي + إعادة تعيين كلمة المرور + استعادة بلا مساس بحساب المالك + منع الكتابة في وضع التدهور)"
+PANEL_VERSION = "P8 (ختم 8 — علاج تجمّد تفاصيل الشركة: مهلة قاعدة 12 ثانية + استعادة ذاتية من الاتصال الميت + مهلة واجهة وزر إعادة محاولة + استعلام تفاصيل مجمّع)"
 
 # خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
 # حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
@@ -273,9 +292,17 @@ CREATE TABLE IF NOT EXISTS push_log (
 
 def _pg_dsn():
     dsn = PANEL_DB_URL
+    # خ8: لا نفرض sslmode=require على قاعدة محلية/داخلية (localhost أو
+    # عنوان IP مباشر) — لا تدعم SSL أصلاً وفرضها يكسر الاتصال. القواعد
+    # السحابية (Neon/Supabase/Render) تبقى مع sslmode=require كما هي.
     if "sslmode=" not in dsn:
-        dsn += ("&" if "?" in dsn else "?") + "sslmode=require"
-    if "connect_timeout=" not in dsn:
+        m = re.match(r"^(postgres(?:ql)?://[^/@]+@)([^/:]+)(:\d+)?(/|$)", dsn)
+        host = m.group(2).lower() if m else ""
+        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.startswith("[::1]"):
+            dsn += ("&" if "?" in dsn else "?") + "connect_timeout=10"
+        else:
+            dsn += ("&" if "?" in dsn else "?") + "sslmode=require&connect_timeout=10"
+    elif "connect_timeout=" not in dsn:
         dsn += ("&" if "?" in dsn else "?") + "connect_timeout=10"
     return dsn
 
@@ -364,6 +391,20 @@ class _PgConn:
             try:
                 cn = psycopg2.connect(dsn, keepalives=1, keepalives_idle=25,
                                       keepalives_interval=5, keepalives_count=3)
+                # خ8: مهلة قاعدة حقيقية — كان الاستعلام على اتصال مات بصمت
+                # (سبات Neon أو انقطاع شبكة) يبقى معلقاً دقائق طويلة وهو
+                # حاصل على _pg_lock فتقف اللوحة كلها على «جارِ التحميل…».
+                # الآن: أي استعلام أطول من 12 ثانية يُلغى ويستعيد الكود
+                # اتصالاً جديداً تلقائياً (إعادة المحاولة الموجودة في execute).
+                try:
+                    sc = cn.cursor()
+                    sc.execute("SET statement_timeout = 12000")
+                    sc.execute("SET lock_timeout = 4000")
+                    sc.execute("SET idle_in_transaction_session_timeout = 20000")
+                    cn.commit()
+                    sc.close()
+                except Exception:
+                    pass   # خادم رفض الضبط — لا تعطّل الاتصال بسببه
                 _pg_pool["cn"] = cn
                 _pg_pool["cr"] = cn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
                 _pg_pool["last"] = time.time()
@@ -819,6 +860,20 @@ def features_effective(cid):
         v["key"] = k
         v.setdefault("value", v.pop("default"))
     return eff
+
+
+def company_detail(cid):
+    """خ8: تفاصيل الشركة استحواذ واحد على قفل الاتصال المشترك بدل 4 —
+    كانت نقطة التفاصيل تفتح القفل وتغلقه أربع مرات متتالية، فتتزاحم مع
+    خيوط audit ونبضة keep-alive وتطول على الشبكات البطيئة."""
+    co = company_get(cid)
+    if not co:
+        return None
+    ps = pushes_list(10)
+    return {"company": co,
+            "features": features_effective(cid),
+            "audit": audit_list(30, cid),
+            "pushes": [p for p in ps if p["company_id"] == cid]}
 
 
 def features_save(cid, incoming):
@@ -1558,16 +1613,12 @@ async def h_company_delete(request):
 
 async def h_company_get(request):
     cid = _cid(request)
-    co = await _run_db(company_get, cid)
-    if not co:
+    d = await _run_db(company_detail, cid)   # خ8: استعلام مجمّع واحد
+    if not d:
         return jerr("الشركة غير موجودة.", 404)
-    eff = await _run_db(features_effective, cid)
-    aud = await _run_db(audit_list, 30, cid)
-    ps = await _run_db(pushes_list, 10)
-    return jr({"ok": True, "company": co, "features": eff,
-               "subscription": co["subscription"],
-               "audit": aud,
-               "pushes": [p for p in ps if p["company_id"] == cid]})
+    return jr({"ok": True, "company": d["company"], "features": d["features"],
+               "subscription": d["company"]["subscription"],
+               "audit": d["audit"], "pushes": d["pushes"]})
 
 
 async def h_key_regen(request):
@@ -1844,16 +1895,23 @@ $("#go").addEventListener("click", async function(){
   if (!pw) { err("اكتب كلمة المرور."); return; }
   b.disabled = true; var old = b.textContent; b.textContent = "…";
   try {
+    // خ8: مهلة 30 ثانية — لا دوّامة أبدية إذا كان الخادم أو الشبكة عالقين
+    var ctl = ("AbortController" in window) ? new AbortController() : null;
+    var tm = ctl ? setTimeout(function(){ ctl.abort(); }, 30000) : null;
     var _pb = (location.pathname.replace(/\/+$/, "").indexOf("/companies") === 0) ? "/companies" : "";
     var res = await fetch(_pb + (mode === "setup" ? "/api/setup" : "/api/login"), {
       method: "POST", credentials: "same-origin",
       headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-      body: JSON.stringify({ password: pw }) });
+      body: JSON.stringify({ password: pw }), signal: ctl ? ctl.signal : undefined });
+    if (tm) clearTimeout(tm);
     var d = null; try { d = await res.json(); } catch(e) {}
     if (!res.ok) { err((d && d.error) || ("HTTP " + res.status)); return; }
     location.href = _pb + "/";
-  } catch(e) { err(e.message || "خطأ شبكة"); }
-  finally { b.disabled = false; b.textContent = old; }
+  } catch(e) {
+    err(ctl && ctl.signal && ctl.signal.aborted
+      ? "انتهت مهلة الطلب (30 ثانية) — أعد المحاولة"
+      : (e.message || "خطأ شبكة"));
+  } finally { b.disabled = false; b.textContent = old; }
 });
 $("#pw").addEventListener("keydown", function(e){ if (e.key === "Enter") $("#go").click(); });
 })();
@@ -2040,9 +2098,20 @@ async function api(path, opt){
   opt = opt || {};
   opt.headers = Object.assign({ "X-Requested-With": "fetch" }, opt.headers || {});
   opt.credentials = "same-origin";
+  // خ8: مهلة 35 ثانية — كانت الشاشة تبقى على «جارِ التحميل…» إلى الأبد
+  // إذا تعطل الخادم أو الشبكة دون رد صريح.
+  var ctl = ("AbortController" in window) ? new AbortController() : null;
+  if (ctl) opt.signal = ctl.signal;
+  var tm = ctl ? setTimeout(function(){ ctl.abort(); }, 35000) : null;
   var r;
   try { r = await fetch(_papi(path), opt); }
-  catch(e) { throw new Error("خطأ شبكة — تحقق من الاتصال بالخادم"); }
+  catch(e) {
+    if (tm) clearTimeout(tm);
+    throw new Error(ctl && ctl.signal && ctl.signal.aborted
+      ? "انتهت مهلة الطلب (35 ثانية) — الخادم أو الشبكة بطيء جداً، أعد المحاولة"
+      : "خطأ شبكة — تحقق من الاتصال بالخادم");
+  }
+  if (tm) clearTimeout(tm);
   if (r.status === 401) { location.href = _pbase() + "/login"; throw new Error("الجلسة منتهية"); }
   var d = null; try { d = await r.json(); } catch(e) {}
   if (!r.ok) throw new Error((d && d.error) || ("HTTP " + r.status));
@@ -2190,10 +2259,24 @@ function addCompanyModal(){
 /* ── تفاصيل شركة ── */
 async function openCompany(id){
   var main = $("#main");
+  // خ8: تنبيه مبكر أن الانتظار طبيعي على شبكة بطيئة — بدل شاشة صامتة طويلة
+  var hintT = setTimeout(function(){
+    var p = $("#main .psub");
+    if (p) p.textContent = "جارِ التحميل… الشبكة بطيئة أو القاعدة تستجيب ببطء — ما زلنا ننتظر (حتى 35 ثانية ثم رسالة واضحة)";
+  }, 8000);
   main.innerHTML = '<p class="psub">جارِ التحميل…</p>';
-  var d = await api("/api/companies/" + id);
-  S.cur = d; S.tab = "features"; S.keyVisible = false;
-  renderCompany();
+  try {
+    var d = await api("/api/companies/" + id);
+    S.cur = d; S.tab = "features"; S.keyVisible = false;
+    renderCompany();
+  } catch(e) {
+    main.innerHTML = '<div class="sec" style="max-width:560px"><h3>⚠️ تعذر فتح تفاصيل الشركة</h3>'
+      + '<p class="psub" style="margin-bottom:12px">' + esc(e.message || "خطأ غير معروف") + '</p>'
+      + '<div class="btnrow"><button class="btn pri" id="btnRetryCo">🔄 أعد المحاولة</button>'
+      + '<button class="btn ghost" id="btnBackCo">← رجوع إلى الشركات</button></div></div>';
+    $("#btnRetryCo").addEventListener("click", function(){ openCompany(id); });
+    $("#btnBackCo").addEventListener("click", function(){ nav("companies"); });
+  } finally { clearTimeout(hintT); }
 }
 function renderCompany(){
   var c = S.cur.company;
@@ -2216,7 +2299,7 @@ function renderCompany(){
     + '<button class="tabbtn" data-tab="log">🗒️ سجل الشركة</button>'
     + '</div><div id="tabBox"></div>';
   main.innerHTML = h;
-  $("#btnBack").addEventListener("click", loadCompanies);
+  $("#btnBack").addEventListener("click", function(){ nav("companies"); });   // خ8: أخطاء الشبكة تعالج في nav
   $("#btnTest").addEventListener("click", runTest);
   $("#btnPush").addEventListener("click", runPush);
   armDouble($("#btnDel"), deleteCompany);
