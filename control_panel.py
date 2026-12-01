@@ -153,7 +153,7 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P9 (ختم 9 — ترحيل تلقائي لمخطط القاعدة علاجاً لعطل التفاصيل + تحكم فعلي بإيقاف/تشغيل/تقييد تطبيق الشركة + تذكير اشتراك فقط بلا أي دفع إلزامي)"
+PANEL_VERSION = "P10 (ختم 10 — تسلسل JSON آمن: أعمدة القاعدة الحية القديمة TIMESTAMPTZ تعود datetime من RealDictCursor فسقطت تفاصيل الشركة بـ«عطل من الخادم: Object of type datetime is not JSON serializable» — كل خرج JSON الآن يمر على _json_default فيتحول التاريخ إلى ISO تلقائياً وتنزيل النسخة الاحتياطية كذلك، بلا انقطاع على أي نوع عمود مستقبلي. السابق ختم 9: ترحيل تلقائي لمخطط القاعدة علاجاً لعطل التفاصيل + تحكم فعلي بإيقاف/تشغيل/تقييد تطبيق الشركة + تذكير اشتراك فقط بلا أي دفع إلزامي)"
 
 # خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
 # حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
@@ -1450,9 +1450,30 @@ async def auth_mw(request, handler):
     return await handler(request)
 
 
+def _json_default(o):
+    """خ10: تسلسل JSON آمن — القيم التي لا يعرفها json.dumps تتحول نصاً.
+    الجذر المُثبت (لقطة المالك 2026-12-01): قاعدة اللوحة الحية (Neon) أُنشئت
+    بنسخة لوحة أقدم فأعمدة توقيتها TIMESTAMPTZ/TIMESTAMP، وCREATE TABLE IF
+    NOT EXISTS لا يصحح الأنواع وترحيل خ9 يضيف الأعمدة الناقصة فقط — قراءة
+    RealDictCursor تعيد datetime وjson.dumps في jr كان بلا default فسقطت
+    تفاصيل الشركة بـ«عطل من الخادم: Object of type datetime is not JSON
+    serializable» وكان تنزيل النسخة الاحتياطية سيسقط كذلك. الآن: كل ما فيه
+    isoformat() (datetime/date/time) يُسلسل ISO، البايتات تُفك UTF-8 بلا
+    انفجار، وما عدا ذلك (Decimal/UUID/timedelta…) str() — لا استجابة JSON
+    تسقط على نوع غير متوقع من أي مخطط قاعدة بعد اليوم."""
+    try:
+        return o.isoformat()
+    except Exception:
+        pass
+    if isinstance(o, (bytes, bytearray)):
+        return bytes(o).decode("utf-8", "replace")
+    return str(o)
+
+
 def jr(data, status=200):
     return web.json_response(data, status=status,
-                             dumps=lambda d: json.dumps(d, ensure_ascii=False))
+                             dumps=lambda d: json.dumps(d, ensure_ascii=False,
+                                                        default=_json_default))
 
 
 def jerr(msg, status=400):
@@ -1770,7 +1791,8 @@ async def h_backup(request):
         return g
     d = await _run_db(backup_dump)
     fname = "panel_backup_" + _now_iso().replace(":", "").replace("-", "") + ".json"
-    return web.Response(body=json.dumps(d, ensure_ascii=False, indent=1).encode("utf-8"),
+    return web.Response(body=json.dumps(d, ensure_ascii=False, indent=1,
+                        default=_json_default).encode("utf-8"),
                         content_type="application/json", charset="utf-8",
                         headers={"Content-Disposition": 'attachment; filename="' + fname + '"',
                                  "Cache-Control": "no-store"})
