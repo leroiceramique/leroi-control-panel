@@ -153,11 +153,16 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P10 (ختم 10 — تسلسل JSON آمن: أعمدة القاعدة الحية القديمة TIMESTAMPTZ تعود datetime من RealDictCursor فسقطت تفاصيل الشركة بـ«عطل من الخادم: Object of type datetime is not JSON serializable» — كل خرج JSON الآن يمر على _json_default فيتحول التاريخ إلى ISO تلقائياً وتنزيل النسخة الاحتياطية كذلك، بلا انقطاع على أي نوع عمود مستقبلي. السابق ختم 9: ترحيل تلقائي لمخطط القاعدة علاجاً لعطل التفاصيل + تحكم فعلي بإيقاف/تشغيل/تقييد تطبيق الشركة + تذكير اشتراك فقط بلا أي دفع إلزامي)"
+PANEL_VERSION = "P11 (ختم 11 — دورة الاشتراك والدفع اليدوي الموثوقة: تسجيل دفعة يدوية بالمبلغ والتاريخ والطريقة واسم الموظف، خطوة تأكيد صريحة «تأكيد استلام الدفع وتفعيل الاشتراك الجديد؟»، لا تتفعل الخطة ولا الميزات قبل التأكيد، منع تكرار احتساب الدفع بالمعرّف الفريد، إيصال تطبيق إلزامي من الشركة (applied:true أو قراءة عكسية من قاعتها) فلا نجاح وهمي، مزامنة الخطة والتواريخ والميزات معاً، سجل تدقيق متسلسل بالهاش ضد العبث، ورفض كل كتابة على Render ما لم تكن قاعدة اللوحة الدائمة PANEL_DB_URL موصولة — نهاية فقدان البيانات بنيوياً. السابق ختم 10 — تسلسل JSON آمن: أعمدة القاعدة الحية القديمة TIMESTAMPTZ تعود datetime من RealDictCursor فسقطت تفاصيل الشركة بـ«عطل من الخادم: Object of type datetime is not JSON serializable» — كل خرج JSON الآن يمر على _json_default فيتحول التاريخ إلى ISO تلقائياً وتنزيل النسخة الاحتياطية كذلك، بلا انقطاع على أي نوع عمود مستقبلي. السابق ختم 9: ترحيل تلقائي لمخطط القاعدة علاجاً لعطل التفاصيل + تحكم فعلي بإيقاف/تشغيل/تقييد تطبيق الشركة + تذكير اشتراك فقط بلا أي دفع إلزامي)"
 
 # خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
 # حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
-_db_status = {"mode": "sqlite", "ok": None, "error": "", "degraded": False}
+_db_status = {"mode": "sqlite", "ok": None, "error": "", "degraded": False,
+              "ephemeral": False}
+
+# v224: إصدار عقد التكامل الموحد بين اللوحة وتطبيق الشركة — العقد المرجعي
+# في INTEGRATION_API.md، والفحص الآلي في tools/check_integration_compat.py.
+INTEGRATION_API_VERSION = "1"
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [PANEL] %(levelname)s %(message)s")
@@ -252,6 +257,31 @@ CREATE TABLE IF NOT EXISTS push_log (
     ok INTEGER NOT NULL,
     method TEXT DEFAULT '',
     detail TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS payments (
+    id TEXT PRIMARY KEY,
+    company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL,
+    amount REAL NOT NULL DEFAULT 0,
+    currency TEXT DEFAULT 'DZD',
+    method TEXT DEFAULT '',
+    paid_at TEXT DEFAULT '',
+    confirmed_by TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    sync_status TEXT DEFAULT 'none',
+    sync_detail TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    confirmed_at TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS audit_chain (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    actor TEXT DEFAULT '',
+    action TEXT NOT NULL,
+    company_id INTEGER,
+    entity TEXT DEFAULT '',
+    before_json TEXT DEFAULT '',
+    after_json TEXT DEFAULT '',
+    prev_hash TEXT DEFAULT '',
+    hash TEXT NOT NULL);
 """
 
 PG_SCHEMA = """
@@ -305,6 +335,31 @@ CREATE TABLE IF NOT EXISTS push_log (
     ok INTEGER NOT NULL,
     method TEXT DEFAULT '',
     detail TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS payments (
+    id TEXT PRIMARY KEY,
+    company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL,
+    amount REAL NOT NULL DEFAULT 0,
+    currency TEXT DEFAULT 'DZD',
+    method TEXT DEFAULT '',
+    paid_at TEXT DEFAULT '',
+    confirmed_by TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    sync_status TEXT DEFAULT 'none',
+    sync_detail TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    confirmed_at TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS audit_chain (
+    id SERIAL PRIMARY KEY,
+    ts TEXT NOT NULL,
+    actor TEXT DEFAULT '',
+    action TEXT NOT NULL,
+    company_id INTEGER,
+    entity TEXT DEFAULT '',
+    before_json TEXT DEFAULT '',
+    after_json TEXT DEFAULT '',
+    prev_hash TEXT DEFAULT '',
+    hash TEXT NOT NULL);
 """
 
 
@@ -349,11 +404,13 @@ def _pg_err(e):
 
 
 def _mark_db(ok, err=""):
-    """خ4: تحديث حالة القاعدة الحية المعروضة في /health وشريط اللوحة."""
+    """خ4: تحديث حالة القاعدة الحية المعروضة في /health وشريط اللوحة.
+    ephemeral (خ11): لا قاعدة دائمة مضبوطة أصلاً — الكتابة التجارية مرفوضة على Render."""
     _db_status["ok"] = ok
     if err:
         _db_status["error"] = (err or "")[:300]
     _db_status["mode"] = "postgres" if USE_PG else "sqlite"
+    _db_status["ephemeral"] = (not USE_PG)
 
 
 _pg_pool = {"cn": None, "cr": None, "last": 0.0}
@@ -935,6 +992,7 @@ def company_detail(cid):
     ps = pushes_list(10)
     return {"company": co,
             "features": features_effective(cid),
+            "payments": payments_list(cid, 30),
             "audit": audit_list(30, cid),
             "pushes": [p for p in ps if p["company_id"] == cid]}
 
@@ -976,34 +1034,28 @@ def sub_get(cid):
 
 
 def sub_save(cid, data):
+    """ختم 11: تصحيح التواريخ والملاحظة فقط. تغيير الخطة أو السعر أو إنشاء
+    اشتراك جديد لا يتم إلا عبر تسجيل دفعة وتأكيدها (payment_confirm) —
+    لا تتفعل خطة ولا ميزات قبل تأكيد استلام الدفع."""
     co = company_get(cid)
     if not co:
         return (None, "الشركة غير موجودة.")
-    plan = str(data.get("plan") or "").strip()
-    if plan not in PLANS:
-        return (None, "خطة غير معروفة — الخيارات: تجريبي، شهري، سنوي، دائم.")
-    try:
-        price = round(float(data.get("price") or 0), 2)
-    except (TypeError, ValueError):
-        return (None, "السعر يجب أن يكون رقماً.")
-    if price < 0:
-        return (None, "السعر لا يكون سالباً.")
+    cur = sub_get(cid)
+    if not cur or not cur.get("plan"):
+        return (None, "لا اشتراك قائم — اشتراك جديد يبدأ بتسجيل دفعة وتأكيدها في تبويب الاشتراك.")
+    plan = cur["plan"]
     start = _clean_date(data.get("start_date"))
     end = _clean_date(data.get("end_date"))
     if plan == "permanent":
         end = ""
     elif not end:
-        return (None, "حدد تاريخ انتهاء الاشتراك (أو اختر خطة «دائم»).")
+        return (None, "حدد تاريخ انتهاء الاشتراك (أو سجّل دفعة خطة «دائم» جديدة).")
     if plan != "permanent" and start and end and end < start:
         return (None, "تاريخ الانتهاء قبل تاريخ البدء.")
     with _conn() as c:
-        c.execute("INSERT INTO subscriptions (company_id, plan, price, start_date, end_date, "
-                  "note, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
-                  "ON CONFLICT (company_id) DO UPDATE SET plan=excluded.plan, "
-                  "price=excluded.price, start_date=excluded.start_date, "
-                  "end_date=excluded.end_date, note=excluded.note, updated_at=excluded.updated_at",
-                  (cid, plan, price, start, end, str(data.get("note") or "").strip()[:200],
-                   _now_iso()))
+        c.execute("UPDATE subscriptions SET start_date=?, end_date=?, note=?, updated_at=? "
+                  "WHERE company_id=?",
+                  (start, end, str(data.get("note") or "").strip()[:200], _now_iso(), cid))
         c.commit()
     return (sub_view(sub_get(cid)), None)
 
@@ -1048,25 +1100,255 @@ def sub_view(sub):
             "start_date": start, "end_date": end, "note": sub.get("note") or ""}
 
 
+# ═══════════ ختم 11: دورة الاشتراك والدفع اليدوي الموثوقة ═══════════
+
+PAY_METHODS = {"cash": "نقداً", "transfer": "تحويل بنكي", "baridimob": "بريدي موب",
+               "check": "شيك", "other": "أخرى"}
+
+
+def _chain_json(o):
+    return json.dumps(o, ensure_ascii=False, sort_keys=True, default=_json_default)
+
+
+def _audit_chain(actor, action, company_id=None, entity="", before=None, after=None):
+    """سجل تدقيق متسلسل (hash chain): كل سطر يحمل هاش ما قبله، وأي حذف أو تعديل
+    في المنتصف يكسر السلسلة ويظهر فوراً في audit_chain_verify. الكتابة هنا
+    متزامنة لا خيط خفي لأن ترتيب الأسطر جزء من سلامة السلسلة، وفشلها
+    لا يُسقط العملية نفسها."""
+    ts = _now_iso()
+    try:
+        with _conn() as c:
+            row = c.execute("SELECT hash FROM audit_chain ORDER BY id DESC LIMIT 1").fetchone()
+            prev = dict(row)["hash"] if row else ""
+            body = _chain_json({"ts": ts, "actor": str(actor)[:80],
+                                "action": str(action)[:60], "company_id": company_id,
+                                "entity": str(entity)[:80], "before": before, "after": after})
+            h = hashlib.sha256((prev + "|" + body).encode("utf-8")).hexdigest()
+            c.execute("INSERT INTO audit_chain (ts, actor, action, company_id, entity, "
+                      "before_json, after_json, prev_hash, hash) VALUES (?,?,?,?,?,?,?,?,?)",
+                      (ts, str(actor)[:80], str(action)[:60], company_id, str(entity)[:80],
+                       _chain_json(before) if before is not None else "",
+                       _chain_json(after) if after is not None else "", prev, h))
+            c.commit()
+    except Exception as e:
+        log.warning("تعذرت كتابة سجل التدقيق المتسلسل (%s): %s", action, _pg_err(e))
+
+
+def _chain_entry_body(r):
+    return _chain_json({"ts": r["ts"], "actor": r["actor"], "action": r["action"],
+                        "company_id": r["company_id"], "entity": r["entity"],
+                        "before": json.loads(r["before_json"]) if r["before_json"] else None,
+                        "after": json.loads(r["after_json"]) if r["after_json"] else None})
+
+
+def audit_chain_verify(limit=2000):
+    """إعادة حساب السلسلة كاملة من أولها — سليمة أو موضع أول كسر."""
+    with _conn() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM audit_chain ORDER BY id ASC LIMIT ?", (limit,)).fetchall()]
+    prev = ""
+    for r in rows:
+        h = hashlib.sha256((prev + "|" + _chain_entry_body(r)).encode("utf-8")).hexdigest()
+        if h != r["hash"] or (prev and r["prev_hash"] != prev):
+            return {"ok": False, "broken_at": r["id"], "entries": len(rows)}
+        prev = r["hash"]
+    return {"ok": True, "entries": len(rows), "last_hash": prev}
+
+
+def audit_chain_list(limit=120, cid=None):
+    with _conn() as c:
+        if cid:
+            rows = c.execute("SELECT * FROM audit_chain WHERE company_id=? "
+                             "ORDER BY id DESC LIMIT ?", (cid, limit)).fetchall()
+        else:
+            rows = c.execute("SELECT * FROM audit_chain ORDER BY id DESC LIMIT ?",
+                             (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _pay_view(p):
+    d = dict(p)
+    d["method_label"] = PAY_METHODS.get(d.get("method") or "", d.get("method") or "")
+    d["plan_label"] = PLANS.get(d.get("plan") or "", (d.get("plan") or "؟",))[0]
+    sync = d.get("sync_status") or "none"
+    d["sync_label"] = {"none": "بلا مزامنة", "pending": "مزامنة معلقة",
+                       "synced": "مثبت في التطبيق", "failed": "فشلت المزامنة",
+                       "unverified": "بلا إيصال تطبيق"}.get(sync, sync)
+    return d
+
+
+def payment_get(pid):
+    with _conn() as c:
+        r = c.execute("SELECT * FROM payments WHERE id=?", (pid,)).fetchone()
+    return _pay_view(r) if r else None
+
+
+def payments_list(cid, limit=50):
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM payments WHERE company_id=? "
+                         "ORDER BY created_at DESC LIMIT ?", (cid, limit)).fetchall()
+    return [_pay_view(r) for r in rows]
+
+
+def last_confirmed_payment(cid):
+    with _conn() as c:
+        r = c.execute("SELECT * FROM payments WHERE company_id=? AND status='confirmed' "
+                      "ORDER BY confirmed_at DESC LIMIT 1", (cid,)).fetchone()
+    if not r:
+        return None
+    p = dict(r)
+    return {"payment_id": p["id"], "plan": p["plan"], "amount": p["amount"],
+            "currency": p["currency"], "method": p["method"], "paid_at": p["paid_at"],
+            "confirmed_by": p["confirmed_by"], "status": p["status"]}
+
+
+def payment_create(cid, data):
+    """تسجيل دفعة يدوية — لا تفعيل هنا إطلاقاً: الخطة الجديدة لا تُلمس قبل
+    التأكيد الصريح. منع التكرار: نفس idempotency_key يعيد الدفعة نفسها
+    بلا سطر جديد ولا احتساب مضاعف."""
+    co = company_get(cid)
+    if not co:
+        return (None, "الشركة غير موجودة.")
+    plan = str(data.get("plan") or "").strip()
+    if plan not in PLANS:
+        return (None, "خطة غير معروفة — الخيارات: " + "، ".join(v[0] for v in PLANS.values()) + ".")
+    try:
+        amount = round(float(data.get("amount") or 0), 2)
+    except (TypeError, ValueError):
+        return (None, "المبلغ يجب أن يكون رقماً.")
+    if amount < 0:
+        return (None, "المبلغ لا يكون سالباً.")
+    method = str(data.get("method") or "").strip()
+    if method not in PAY_METHODS:
+        return (None, "طريقة الدفع غير معروفة — الخيارات: " + "، ".join(PAY_METHODS.values()) + ".")
+    paid_at = _clean_date(data.get("paid_at")) or _today()
+    confirmed_by = str(data.get("confirmed_by") or "").strip()[:80]
+    if not confirmed_by:
+        return (None, "اسم الموظف الذي أكد استلام الدفع إلزامي.")
+    idem = str(data.get("idempotency_key") or "").strip()[:80]
+    with _conn() as c:
+        # منع التكرار الشامل: نفس المعرّف لنفس الشركة = نفس الدفعة (بلا احتساب
+        # مضاعف)، ولشركة أخرى = رفض صريح. المعرّف المولَّد تلقائياً uuid —
+        # التصادم عملياً مستحيل فلا حلقة إعادة داخل اتصال PG مشترك.
+        r = c.execute("SELECT company_id FROM payments WHERE id=?",
+                      (idem,)).fetchone() if idem else None
+        if r is not None:
+            if str(r["company_id"]) == str(cid):
+                row = c.execute("SELECT * FROM payments WHERE id=?", (idem,)).fetchone()
+                return (_pay_view(row), "existing")
+            return (None, "معرّف الدفع مستخدم مسبقاً لشركة أخرى.")
+        pid = idem or ("pay_" + secrets.token_hex(16))
+        c.execute("INSERT INTO payments (id, company_id, plan, amount, currency, "
+                  "method, paid_at, confirmed_by, status, sync_status, created_at) "
+                  "VALUES (?,?,?,?,?,?,?,?,'pending','none',?)",
+                  (pid, cid, plan, amount, "DZD", method, paid_at,
+                   confirmed_by, _now_iso()))
+        c.commit()
+        row = c.execute("SELECT * FROM payments WHERE id=?", (pid,)).fetchone()
+    p = _pay_view(row)
+    _audit_chain("owner", "payment_recorded", cid, entity="payment:" + pid,
+                 before=None,
+                 after={"plan": plan, "amount": amount, "method": method,
+                        "paid_at": paid_at, "confirmed_by": confirmed_by,
+                        "status": "pending"})
+    return (p, None)
+
+
+def payment_confirm(pid, actor="owner"):
+    """التأكيد الصريح — البوابة الوحيدة للتفعيل: معاملة واحدة تُثبت الدفعة مؤكدة
+    وتُفعّل الخطة الجديدة (الخطة + السعر + تاريخا البداية والنهاية متزامنة).
+    التكرار آمن: دفعة مؤكدة مسبقاً تعيد حالتها بلا أي تفعيل ثانٍ ولا احتساب مضاعف."""
+    with _conn() as c:
+        r = c.execute("SELECT * FROM payments WHERE id=?", (pid,)).fetchone()
+        if not r:
+            return (None, None, None, "الدفعة غير موجودة.")
+        p = dict(r)
+        if p["status"] == "confirmed":
+            return (_pay_view(p), None, None, "already")
+        cid = p["company_id"]
+        plan = p["plan"]
+        duration = PLANS.get(plan, (plan, 30))[1]
+        start = _today().isoformat()
+        end = "" if duration is None else (date.fromisoformat(start) + timedelta(days=duration)).isoformat()
+        before_sub = sub_get(cid)
+        c.execute("UPDATE payments SET status='confirmed', confirmed_at=?, "
+                  "sync_status='pending' WHERE id=?", (_now_iso(), pid))
+        c.execute("INSERT INTO subscriptions (company_id, plan, price, start_date, "
+                  "end_date, note, updated_at) VALUES (?,?,?,?,?,?,?) "
+                  "ON CONFLICT (company_id) DO UPDATE SET plan=excluded.plan, "
+                  "price=excluded.price, start_date=excluded.start_date, "
+                  "end_date=excluded.end_date, updated_at=excluded.updated_at",
+                  (cid, plan, p["amount"], start, end, "", _now_iso()))
+        c.commit()
+    after_sub = sub_get(cid)
+    p["status"] = "confirmed"
+    p["sync_status"] = "pending"
+    _audit_chain(actor, "payment_confirmed", cid, entity="payment:" + pid,
+                 before={"subscription": before_sub},
+                 after={"subscription": after_sub,
+                        "payment": {k: p.get(k) for k in
+                                    ("id", "plan", "amount", "method", "paid_at",
+                                     "confirmed_by")}})
+    return (_pay_view(p), before_sub, after_sub, None)
+
+
+def payment_set_sync(pid, sync_status, detail):
+    """حالة المزامنة الحقيقية بعد الدفع إلى التطبيق — تُكتب كما حدثت بلا تجميل.
+    الدفع المفقر يبقى مؤكداً (استلام المال حقيقة مستقلة) والمزامنة تُصار بصدق."""
+    with _conn() as c:
+        c.execute("UPDATE payments SET sync_status=?, sync_detail=? WHERE id=?",
+                  (sync_status, str(detail)[:400], pid))
+        r = c.execute("SELECT company_id FROM payments WHERE id=?", (pid,)).fetchone()
+        c.commit()
+    if r:
+        _audit_chain("owner",
+                     "payment_sync_" + ("ok" if sync_status == "synced" else "fail"),
+                     r["company_id"], entity="payment:" + pid,
+                     after={"sync_status": sync_status, "detail": str(detail)[:200]})
+
+
+def sync_pending_companies():
+    """شركات آخر دفعة مؤكدة لديها لم تُثبت في تطبيقها بعد (فشل/بلا إيصال/معلقة)."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT p.company_id, p.sync_status, p.sync_detail, p.confirmed_at, co.name "
+            "FROM payments p LEFT JOIN companies co ON co.id = p.company_id "
+            "WHERE p.status='confirmed' AND p.sync_status IN ('failed','unverified','pending') "
+            "ORDER BY p.confirmed_at DESC LIMIT 20").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["sync_label"] = {"pending": "مزامنة معلقة", "failed": "فشلت المزامنة",
+                           "unverified": "بلا إيصال تطبيق"}.get(d["sync_status"], d["sync_status"])
+        out.append(d)
+    return out
+
+
 def build_payload(co):
-    """حمولة الدفع (خ9): حالة الشركة + صلاحياتها + نسخة اشتراكها — تطبيق
-    الشركة ينفّذ الإيقاف/التقييد فعلياً ويعرض تذكير الاشتراك فقط (تذكير
-    بوجوب الدفع اليدوي لمزود الخدمة — لا إيقاف تلقائي ولا بوابة دفع)."""
+    """حمولة الدفع (خ9+ختم 11): إصدار العقد + حالة الشركة + صلاحياتها + نسخة
+    اشتراكها (بالبداية) + معلومة الدفع الأخير المؤكد — تطبيق الشركة ينفّذ
+    الإيقاف/التقييد فعلياً ويعرض تذكير الاشتراك والدفع فقط (تذكير بوجوب الدفع
+    اليدوي لمزود الخدمة — لا إيقاف تلقائي ولا بوابة دفع)."""
     eff = features_effective(co["id"])
     feats = {k: (v["value"] if v["kind"] == "bool" else int(v["value"]))
              for k, v in eff.items()}
-    return {"version": PANEL_VERSION, "pushed_at": _now_iso(),
+    sub = co["subscription"] or {}
+    return {"api_version": INTEGRATION_API_VERSION,
+            "version": PANEL_VERSION, "pushed_at": _now_iso(),
             "company_status": co.get("status") or "active",
             "features": feats,
-            "subscription": {k: co["subscription"][k] for k in
+            "subscription": {k: sub.get(k) for k in
                              ("plan", "label", "status", "status_label", "days",
-                              "price", "end_date")}}
+                              "price", "start_date", "end_date")},
+            "payment": last_confirmed_payment(co["id"])}
 
 
 # ═══════════════ الدفع الفعلي + الفحص الحي ═══════════════
 
 def _db_push_sync(db_url, key, payload):
-    """كتابة مباشرة في قاعدة الشركة (جدول app_settings) — يُنفذ في ThreadPool."""
+    """كتابة مباشرة في قاعدة الشركة (جدول app_settings) ثم قراءة عكسية للتحقق
+    (ختم 11 — إيصال القاعدة): لا تُحسب المزامنة ناجحة إلا إذا كان المخزَّن
+    مطابقاً حرفياً لما أُرسل. يُنفذ في ThreadPool."""
     if psycopg2 is None:
         raise RuntimeError("مكتبة psycopg2 غير مثبتة.")
     conn = psycopg2.connect(db_url, connect_timeout=10)
@@ -1074,14 +1356,20 @@ def _db_push_sync(db_url, key, payload):
         with conn.cursor() as cur:
             cur.execute("CREATE TABLE IF NOT EXISTS app_settings ("
                         "key TEXT PRIMARY KEY, value TEXT)")
+            cfg_json = json.dumps(payload, ensure_ascii=False)
             cur.execute("INSERT INTO app_settings (key, value) VALUES (%s, %s) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                        ("integration_config", json.dumps(payload, ensure_ascii=False)))
+                        ("integration_config", cfg_json))
             cur.execute("INSERT INTO app_settings (key, value) VALUES (%s, %s) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         ("app_integration_key", key))
+            cur.execute("SELECT value FROM app_settings WHERE key = %s",
+                        ("integration_config",))
+            row = cur.fetchone()
+            if not row or row[0] != cfg_json:
+                raise RuntimeError("القراءة العكسية اختلفت عن ما أُرسل — الكتابة غير مثبتة")
         conn.commit()
-        return "كُتبت الإعدادات في app_settings داخل قاعدة الشركة"
+        return "كُتبت الإعدادات وتحققت بالقراءة العكسية في app_settings داخل قاعدة الشركة"
     finally:
         conn.close()
 
@@ -1100,10 +1388,13 @@ def _db_test_sync(db_url):
 
 
 async def push_company(co, ip):
-    """دفع الإعدادات: بوابة التكامل HTTP أولاً، وإن فشلت/غابت → قاعدة الشركة.
-    النتيجة الحقيقية تُسجل في push_log وaudit_log ولا تُجمَّل أبداً."""
+    """دفع الإعدادات مع إيصال تطبيق إلزامي (ختم 11): بوابة التكامل HTTP أولاً
+    — لا تُحسب ناجحة إلا إذا رد التطبيق بـ applied:true وapi_version مطابق
+    وapplied_keys مطابقة — وإن فشلت/غابت → قاعدة الشركة بالقراءة العكسية.
+    النتيجة الحقيقية تُسجل في push_log وaudit_log ولا تُجمَّل أبداً: بلا إيصال
+    تطبيق الحالة «بلا إيصال» لا «نجاح»."""
     payload = build_payload(co)
-    results, sent = [], False
+    results, sent, verified = [], False, False
     loop = asyncio.get_event_loop()
     url = (co.get("service_url") or "").strip()
     if url:
@@ -1112,10 +1403,28 @@ async def push_company(co, ip):
                 async with s.post(url.rstrip("/") + "/api/integration/config",
                                   json=payload,
                                   headers={"X-Integration-Key": co["integration_key"]}) as r:
-                    body = (await r.text())[:200]
+                    body = (await r.text())[:800]
                     if r.status == 200:
                         sent = True
-                        results.append(("http", "قبِلت بوابة الشركة الإعدادات — " + body))
+                        try:
+                            ack = json.loads(body)
+                        except Exception:
+                            ack = None
+                        if isinstance(ack, dict) and ack.get("applied") is True \
+                                and str(ack.get("api_version") or "") == INTEGRATION_API_VERSION:
+                            sent_keys = sorted((payload.get("features") or {}).keys())
+                            ack_keys = sorted(ack.get("applied_keys") or [])
+                            if ack_keys and ack_keys != sent_keys:
+                                results.append(("http", "التطبيق أكّد التطبيق لكن المفاتيح المطبّقة "
+                                                "اختلفت عن المرسلة — أعد الدفع بعد تحديث التطبيق"))
+                            else:
+                                verified = True
+                                results.append(("http", "التطبيق أكّد التطبيق فعلياً "
+                                                "(applied=true — عقد "
+                                                + str(ack.get("api_version") or "؟") + ")"))
+                        else:
+                            results.append(("http", "استقبل التطبيق الإعدادات (HTTP 200) لكنه لم يعُد "
+                                            "إيصال تطبيق — نسخة قديمة؟ حدّث تطبيق الشركة إلى v224+"))
                     else:
                         results.append(("http", "HTTP " + str(r.status) + ": " + _scrub(body)))
         except Exception as e:
@@ -1125,6 +1434,7 @@ async def push_company(co, ip):
             msg = await loop.run_in_executor(
                 None, _db_push_sync, co["db_url"].strip(), co["integration_key"], payload)
             sent = True
+            verified = True   # القراءة العكسية داخل _db_push_sync هي إيصال القاعدة
             results.append(("db", msg))
         except Exception as e:
             results.append(("db", "فشل الدفع المباشر للقاعدة: " + _scrub(str(e)[:160])))
@@ -1137,7 +1447,8 @@ async def push_company(co, ip):
                   (_now_iso(), co["id"], 1 if ok else 0, method, detail[:500]))
         c.commit()
     audit("push_ok" if ok else "push_fail", co["id"], detail[:200], ip)
-    return {"ok": ok, "method": method, "detail": detail, "payload": payload}
+    return {"ok": ok, "verified": verified, "method": method,
+            "detail": detail, "payload": payload}
 
 
 async def test_company(co):
@@ -1237,6 +1548,7 @@ def overview():
              "end_date": co["subscription"]["end_date"]}
             for co in cos if co["subscription"]["status"] == "expired"],
         "recent_pushes": pushes_list(8),
+        "sync_pending": sync_pending_companies(),
     }
 
 
@@ -1262,9 +1574,14 @@ def backup_dump():
                 "SELECT * FROM audit_log ORDER BY id DESC LIMIT 500").fetchall()],
             "push_log": [dict(r) for r in c.execute(
                 "SELECT * FROM push_log ORDER BY id DESC LIMIT 300").fetchall()],
+            "payments": [dict(r) for r in c.execute(
+                "SELECT * FROM payments ORDER BY created_at DESC LIMIT 500").fetchall()],
+            "audit_chain": [dict(r) for r in c.execute(
+                "SELECT * FROM audit_chain ORDER BY id DESC LIMIT 1000").fetchall()],
         }
     d["audit_log"].reverse()
     d["push_log"].reverse()
+    d["audit_chain"].reverse()
     return d
 
 
@@ -1284,6 +1601,8 @@ def backup_restore(d):
     subs = [s for s in (d.get("subscriptions") or []) if isinstance(s, dict)]
     audits = [a for a in (d.get("audit_log") or []) if isinstance(a, dict)][-500:]
     pushes = [p for p in (d.get("push_log") or []) if isinstance(p, dict)][-300:]
+    pays = [p for p in (d.get("payments") or []) if isinstance(p, dict)]
+    chain = [a for a in (d.get("audit_chain") or []) if isinstance(a, dict)][-1000:]
     admin = (d.get("admin_user") or [])[:1]
     with _conn() as c:
         # خ7: المالك الحالي لا يُسحب من النسخة — استعادة نسخة قديمة لم تعد
@@ -1292,7 +1611,8 @@ def backup_restore(d):
         have_owner = c.execute("SELECT 1 FROM admin_user WHERE id=1").fetchone() is not None
         restore_admin = (not have_owner and admin and admin[0].get("username")
                          and admin[0].get("pw_salt") and admin[0].get("pw_hash"))
-        for t in ("push_log", "audit_log", "subscriptions", "company_features", "companies"):
+        for t in ("push_log", "audit_log", "audit_chain", "payments", "subscriptions",
+                  "company_features", "companies"):
             c.execute("DELETE FROM " + t)
         if not have_owner:
             c.execute("DELETE FROM admin_user")
@@ -1343,9 +1663,34 @@ def backup_restore(d):
                       (str(p.get("ts") or _now_iso()), p.get("company_id"),
                        1 if p.get("ok") else 0, str(p.get("method") or "")[:20],
                        str(p.get("detail") or "")[:500]))
+        for p in pays:
+            c.execute("INSERT INTO payments (id, company_id, plan, amount, currency, "
+                      "method, paid_at, confirmed_by, status, sync_status, sync_detail, "
+                      "created_at, confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                      "ON CONFLICT (id) DO NOTHING",
+                      (str(p.get("id") or "pay_" + secrets.token_hex(12)),
+                       p.get("company_id"), str(p.get("plan") or "trial"),
+                       float(p.get("amount") or 0), str(p.get("currency") or "DZD"),
+                       str(p.get("method") or "")[:20], str(p.get("paid_at") or ""),
+                       str(p.get("confirmed_by") or "")[:80],
+                       "confirmed" if p.get("status") == "confirmed" else "pending",
+                       str(p.get("sync_status") or "none")[:12],
+                       str(p.get("sync_detail") or "")[:400],
+                       str(p.get("created_at") or _now_iso()),
+                       str(p.get("confirmed_at") or "")))
+        for a in chain:
+            c.execute("INSERT INTO audit_chain (id, ts, actor, action, company_id, entity, "
+                      "before_json, after_json, prev_hash, hash) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                      "ON CONFLICT (id) DO NOTHING",
+                      (a.get("id"), str(a.get("ts") or _now_iso()),
+                       str(a.get("actor") or "")[:80], str(a.get("action") or "")[:60],
+                       a.get("company_id"), str(a.get("entity") or "")[:80],
+                       str(a.get("before_json") or "")[:4000],
+                       str(a.get("after_json") or "")[:4000],
+                       str(a.get("prev_hash") or ""), str(a.get("hash") or "")))
         if USE_PG:
             # الإدخال بمعرّفات صريحة — يجب إعادة ضبط العدّاد التسلسلي بعدها
-            for t in ("companies", "audit_log", "push_log"):
+            for t in ("companies", "audit_log", "push_log", "audit_chain"):
                 c.execute("SELECT setval(pg_get_serial_sequence(%s, 'id'), "
                           "COALESCE((SELECT MAX(id) FROM " + t + "), 1))", (t,))
         c.commit()
@@ -1489,14 +1834,26 @@ async def read_json(request):
 
 
 def _degraded_guard():
-    """خ7: في وضع التدهور (اللوحة قلعت على SQLite مؤقت لأن PANEL_DB_URL لم
-    يستجب عند الإقلاع) كل الكتابة معطلة — أي شركة تُضاف الآن تُمسح بأول
-    إعادة نشر ولا تُرحَّل تلقائياً. رفض صريح برسالة واضحة بدل ضياع صامت."""
+    """خ11: حارس الكتابة — نهاية فقدان البيانات بنيوياً. حالتان ترفض كل كتابة تجارية:
+    (أ) التدهور: PANEL_DB_URL مضبوط لكنه لم يستجب عند الإقلاع فقلعت اللوحة على
+    SQLite مؤقت — أي إضافة ستمسح بأول إعادة نشر.
+    (ب) المؤقت المفتوح (جديد ختم 11): PANEL_DB_URL غير مضبوط أصلاً على Render —
+    اللوحة تقرأ وتعرض بياناتها وتسمح بتنزيل النسخة الاحتياطية، لكن أي شركة أو
+    اشتراك أو دفعة تُكتب الآن على قرص Render المؤقت تضيع عند أول نشر أو سبات
+    (وهذا هو سبب فقدان بيانات المالك سابقاً). رفض صريح مع خطوات الاتصال بدل ضياع صامت.
+    استثناءات مقصودة: الجلسات والقراءة وتنزيل النسخة الاحتياطية — طريق الإنقاذ."""
     if _db_status.get("degraded"):
         return jerr("اللوحة تعمل الآن على تخزين مؤقت لأن رابط القاعدة الدائمة "
                     "(PANEL_DB_URL) لم يستجب عند الإقلاع — أي إضافة أو تعديل سيضيع "
                     "عند أول إعادة نشر. صحّح الرابط في Render ← Environment ثم أعد "
                     "النشر، وستعود الكتابة للعمل تلقائياً.", 503)
+    if _db_status.get("ephemeral") and os.environ.get("RENDER"):
+        return jerr("مرفوض — قاعدة اللوحة الدائمة غير موصولة (PANEL_DB_URL غير مضبوط). "
+                    "أي إضافة أو تعديل الآن يُكتب على قرص Render المؤقت الذي يُمسح عند "
+                    "أول نشر أو سبات — وهذا سبب فقدان بياناتك سابقاً. الخطوات: أنشئ "
+                    "قاعدة مجانية في neon.tech ← انسخ رابط postgresql:// ← Render ← "
+                    "Environment ← أضف PANEL_DB_URL ← Save ← أعد النشر. حتى ذلك تبقى "
+                    "القراءة وتنزيل النسخة الاحتياطية متاحين — نزّل نسختك الآن.", 503)
     return None
 
 
@@ -1540,6 +1897,7 @@ async def h_health(request):
                "db_ok": _db_status["ok"],
                "db_error": _db_status["error"],
                "degraded": _db_status["degraded"],
+               "ephemeral": _db_status["ephemeral"],
                "keep_alive": {"on": bool(KEEP_ALIVE_ON and _ka_urls()),
                               "interval_s": KEEP_ALIVE_INTERVAL,
                               "targets": len(_ka_urls())}})
@@ -1556,6 +1914,9 @@ async def h_setup(request):
 async def h_api_setup(request):
     if request.headers.get("X-Requested-With") != "fetch":   # خ7: مثل باقي نقاط التعديل
         return jerr("طلب مرفوض — رأس الأمان مفقود.", 403)
+    g = _degraded_guard()
+    if g:
+        return g
     if await _run_db(admin_exists):
         return jerr("المالك موجود أصلاً — افتح /login.", 403)
     d = await read_json(request)
@@ -1631,7 +1992,8 @@ async def h_api_me(request):
                "storage": _db_status["mode"],
                "db_ok": _db_status["ok"],
                "db_error": _db_status["error"],
-               "degraded": _db_status["degraded"]})
+               "degraded": _db_status["degraded"],
+               "ephemeral": _db_status["ephemeral"]})
 
 
 async def h_dashboard(request):
@@ -1705,6 +2067,7 @@ async def h_company_get(request):
         return jerr("الشركة غير موجودة.", 404)
     return jr({"ok": True, "company": d["company"], "features": d["features"],
                "subscription": d["company"]["subscription"],
+               "payments": d.get("payments") or [],
                "audit": d["audit"], "pushes": d["pushes"]})
 
 
@@ -1748,13 +2111,120 @@ async def h_subscription_save(request):
     sub, err = await _run_db(sub_save, cid, d)
     if err:
         return jerr(err)
-    audit("subscription_save", cid, "اشتراك «" + sub["label"] + "» — " + sub["status_label"],
+    audit("subscription_save", cid, "تصحيح تواريخ اشتراك «" + sub["label"] + "»",
           _client_ip(request))
     out = {"ok": True, "subscription": sub}
     if d.get("push"):
         push = await push_company(await _run_db(company_get, cid), _client_ip(request))
-        out["push"] = {"ok": push["ok"], "method": push["method"], "detail": push["detail"]}
+        out["push"] = {"ok": push["ok"], "verified": push.get("verified", False),
+                       "method": push["method"], "detail": push["detail"]}
     return jr(out)
+
+
+# ── ختم 11: مسارات دورة الاشتراك والدفع اليدوي ──
+
+async def h_plans(request):
+    return jr({"ok": True,
+               "plans": {k: {"label": v[0], "days": v[1]} for k, v in PLANS.items()},
+               "methods": dict(PAY_METHODS),
+               "api_version": INTEGRATION_API_VERSION})
+
+
+async def h_payments_list(request):
+    cid = _cid(request)
+    if not await _run_db(company_get, cid):
+        return jerr("الشركة غير موجودة.", 404)
+    return jr({"ok": True, "payments": await _run_db(payments_list, cid)})
+
+
+async def h_payment_create(request):
+    g = _degraded_guard()
+    if g:
+        return g
+    cid = _cid(request)
+    d = await read_json(request)
+    p, err = await _run_db(payment_create, cid, d)
+    if err == "existing":
+        return jr({"ok": True, "payment": p, "duplicate": True,
+                   "message": "هذه الدفعة مسجّلة مسبقاً بنفس المعرّف — لم تُحتسب مرتين."})
+    if err:
+        return jerr(err)
+    return jr({"ok": True, "payment": p,
+               "confirm_question": "تأكيد استلام الدفع وتفعيل الاشتراك الجديد؟"})
+
+
+async def _apply_sync(pid, push):
+    """ترجمة نتيجة الدفع الحقيقية إلى حالة مزامنة صادقة — بلا نجاح وهمي:
+    synced = إيصال تطبيق مثبت، unverified = استقبل دون إيصال، failed = لم يصل."""
+    if push["ok"] and push.get("verified"):
+        await _run_db(payment_set_sync, pid, "synced", push["detail"])
+        return {"status": "synced", "label": "مثبت في التطبيق"}
+    if push["ok"]:
+        await _run_db(payment_set_sync, pid, "unverified", push["detail"])
+        return {"status": "unverified", "label": "بلا إيصال تطبيق"}
+    await _run_db(payment_set_sync, pid, "failed", push["detail"])
+    return {"status": "failed", "label": "فشلت المزامنة"}
+
+
+async def h_payment_confirm(request):
+    g = _degraded_guard()
+    if g:
+        return g
+    pid = request.match_info.get("pid", "")
+    p, _b, _a, err = await _run_db(payment_confirm, pid, request["user"])
+    if err and err != "already":
+        return jerr(err, 404)
+    if err == "already":
+        return jr({"ok": True, "payment": p, "already_confirmed": True,
+                   "message": "هذه الدفعة مؤكدة مسبقاً — لا تفعيل مزدوج."})
+    co = await _run_db(company_get, p["company_id"])
+    push = await push_company(co, _client_ip(request))
+    sync = await _apply_sync(pid, push)
+    fresh = await _run_db(payment_get, pid)
+    sub = await _run_db(sub_get, p["company_id"])
+    audit("payment_confirmed", p["company_id"],
+          "خطة «" + (sub or {}).get("plan", "؟") + "» مفعّلة بعد تأكيد الدفع — مزامنة: "
+          + sync["status"], _client_ip(request))
+    return jr({"ok": True, "activated": True, "payment": fresh,
+               "subscription": sub_view(sub), "sync": sync,
+               "push": {"ok": push["ok"], "verified": push.get("verified", False),
+                        "method": push["method"], "detail": push["detail"]},
+               "message": "تم تأكيد الدفع وتفعيل الاشتراك الجديد بنجاح"})
+
+
+async def h_payment_retry(request):
+    g = _degraded_guard()
+    if g:
+        return g
+    pid = request.match_info.get("pid", "")
+    p = await _run_db(payment_get, pid)
+    if not p:
+        return jerr("الدفعة غير موجودة.", 404)
+    if p["status"] != "confirmed":
+        return jerr("الدفعة لم تؤكد بعد — أكّدها أولاً ثم تتم المزامنة.", 400)
+    co = await _run_db(company_get, p["company_id"])
+    if not co:
+        return jerr("الشركة غير موجودة.", 404)
+    push = await push_company(co, _client_ip(request))
+    sync = await _apply_sync(pid, push)
+    fresh = await _run_db(payment_get, pid)
+    return jr({"ok": True, "payment": fresh, "sync": sync,
+               "push": {"ok": push["ok"], "verified": push.get("verified", False),
+                        "method": push["method"], "detail": push["detail"]},
+               "message": "مزامنة الدفعة: " + sync["label"]})
+
+
+async def h_audit_chain(request):
+    cid = None
+    try:
+        cid = int(request.query.get("company_id") or "") or None
+    except (TypeError, ValueError):
+        cid = None
+    return jr({"ok": True, "chain": await _run_db(audit_chain_list, 120, cid)})
+
+
+async def h_audit_chain_verify(request):
+    return jr({"ok": True, "verify": await _run_db(audit_chain_verify, 2000)})
 
 
 async def h_push(request):
@@ -1786,9 +2256,8 @@ async def h_audit(request):
 
 
 async def h_backup(request):
-    g = _degraded_guard()
-    if g:
-        return g
+    # خ11: تنزيل النسخة الاحتياطية متاح دائماً — حتى في الوضع المؤقت/المتدهور —
+    # لأنه طريق إنقاذ البيانات لا كتابة عليها.
     d = await _run_db(backup_dump)
     fname = "panel_backup_" + _now_iso().replace(":", "").replace("-", "") + ".json"
     return web.Response(body=json.dumps(d, ensure_ascii=False, indent=1,
@@ -1911,6 +2380,13 @@ def build_app():
     _route("POST", "/api/companies/{cid}/regen-key", h_key_regen)
     _route("POST", "/api/companies/{cid}/features", h_features_save)
     _route("POST", "/api/companies/{cid}/subscription", h_subscription_save)
+    _route("GET", "/api/plans", h_plans)
+    _route("GET", "/api/companies/{cid}/payments", h_payments_list)
+    _route("POST", "/api/companies/{cid}/payments", h_payment_create)
+    _route("POST", "/api/payments/{pid}/confirm", h_payment_confirm)
+    _route("POST", "/api/payments/{pid}/retry-sync", h_payment_retry)
+    _route("GET", "/api/audit-chain", h_audit_chain)
+    _route("GET", "/api/audit-chain/verify", h_audit_chain_verify)
     _route("POST", "/api/companies/{cid}/push", h_push)
     _route("POST", "/api/companies/{cid}/test", h_test)
     _route("GET", "/api/audit", h_audit)
@@ -2207,7 +2683,9 @@ async function api(path, opt){
 }
 var ACTION = { company_create:"إضافة شركة", company_edit:"تعديل شركة",
   company_delete:"حذف شركة", features_save:"حفظ الصلاحيات",
-  subscription_save:"حفظ الاشتراك", push_ok:"دفع ناجح", push_fail:"فشل دفع",
+  subscription_save:"تصحيح تواريخ الاشتراك", push_ok:"دفع ناجح", push_fail:"فشل دفع",
+  payment_recorded:"تسجيل دفعة يدوية", payment_confirmed:"تأكيد الدفع والتفعيل",
+  payment_sync_ok:"مزامنة الدفع — نجحت", payment_sync_fail:"مزامنة الدفع — فشلت",
   connection_test:"فحص اتصال", key_regen:"إعادة توليد المفتاح",
   login_ok:"دخول المالك", login_fail:"محاولة دخول فاشلة", logout:"خروج",
   setup:"تأسيس اللوحة", restore:"استعادة نسخة احتياطية",
@@ -2263,6 +2741,13 @@ async function loadOverview(){
       h += '<tr><td><b>' + esc(x.name) + '</b></td><td><span class="badge bg-amber">' + daysText(x.days) + '</span></td><td>' + esc(x.end_date || "—") + '</td><td><button class="btn ghost sm" data-open="' + x.id + '">إدارة</button></td></tr>';
     });
     h += '</tbody></table></div></div>';
+  }
+  if ((o.sync_pending || []).length) {
+    h += '<div class="sec"><h3>🔄 تثبيت معلّق في التطبيقات — دفعات مؤكدة لم تصل تطبيقها بعد</h3><div class="tbl-wrap"><table><thead><tr><th>الشركة</th><th>الحالة</th><th>التفصيل</th><th></th></tr></thead><tbody>';
+    o.sync_pending.forEach(function(x){
+      h += '<tr><td><b>' + esc(x.name || ("#" + x.company_id)) + '</b></td><td><span class="badge bg-amber">' + esc(x.sync_label) + '</span></td><td class="wrap">' + esc(x.sync_detail || "") + '</td><td><button class="btn ghost sm" data-open="' + x.company_id + '">إدارة</button></td></tr>';
+    });
+    h += '</tbody></table></div><div class="note">الإصلاح: افتح الشركة ← تبويب الاشتراك ← «مزامنة التطبيق» على الدفعة — أو حدّث تطبيق الشركة إن كان قديماً بلا إيصال تطبيق.</div></div>';
   }
   h += '<div class="sec"><h3>🚀 آخر عمليات الدفع</h3>';
   var ps = o.recent_pushes || [];
@@ -2448,52 +2933,102 @@ async function saveFeatures(){
 }
 function tabSubscription(){
   var s = S.cur.subscription;
+  var pays = S.cur.payments || [];
   var plans = S.plans || {};
   var opts = "";
   Object.keys(plans).forEach(function(k){ opts += '<option value="' + k + '"' + (s.plan === k ? " selected" : "") + '>' + esc(plans[k]) + '</option>'; });
-  if (!s.plan) opts = '<option value="" selected>— اختر خطة —</option>' + opts;
-  var h = '<div class="note">حالة الاشتراك تُحسب <b>حياً</b> عند كل قراءة، وتُدفع نسخة منها مع الإعدادات '
-    + 'ليظهر في تطبيق الشركة <b>تذكير فقط</b> بوجوب الدفع قبل انتهاء الصلاحية — '
-    + 'الدفع يدوي خارج النظام ولا حواجز دفع إطلاقاً، والإيقاف قرار يدوي من هنا (زر الموقوف في الإعدادات).</div>'
+  var h = '<div class="note">دورة الاشتراك الموثوقة: سجّل الدفعة (المبلغ + التاريخ + الطريقة + اسم الموظف) ← تأكيد صريح «تأكيد استلام الدفع وتفعيل الاشتراك الجديد؟» ← تفعيل الخطة الجديدة وتثبيتها في تطبيق الشركة بإيصال تطبيق حقيقي. <b>لا تتفعل الخطة قبل التأكيد إطلاقاً</b>، والدفع يدوي خارج النظام، وإعادة إرسال نفس الدفعة لا تُحتسب مرتين.</div>'
     + '<div style="margin-bottom:12px">' + subBadge(s) + ' <b style="font-size:14px">' + daysText(s.days) + '</b></div>'
-    + '<label class="f">الخطة</label><select class="in" id="sPlan">' + opts + '</select>'
-    + '<label class="f">السعر (دج — 0 = مجاني)</label><input class="in" id="sPrice" type="number" min="0" step="0.01" value="' + (s.price || 0) + '">'
+    + '<div class="sec"><h3>🧾 تسجيل دفعة يدوية وتغيير الخطة</h3>'
+    + '<label class="f">الخطة (الحالية: ' + esc(s.label || "بلا") + ')</label><select class="in" id="pPlan">' + opts + '</select>'
+    + '<label class="f">المبلغ المدفوع (دج)</label><input class="in" id="pAmount" type="number" min="0" step="0.01" value="0">'
+    + '<label class="f">طريقة الدفع</label><select class="in" id="pMethod">'
+    + '<option value="cash">نقداً</option><option value="transfer">تحويل بنكي</option>'
+    + '<option value="baridimob">بريدي موب</option><option value="check">شيك</option>'
+    + '<option value="other">أخرى</option></select>'
+    + '<label class="f">تاريخ استلام الدفع</label><input class="in" id="pPaidAt" type="date" value="' + todayStr() + '">'
+    + '<label class="f">الموظف الذي أكد استلام الدفع (إلزامي)</label><input class="in" id="pBy" maxlength="80" placeholder="الاسم">'
+    + '<div class="btnrow" style="margin-top:10px"><button class="btn pri" id="btnPaySave">🧾 تسجيل الدفعة</button></div></div>'
+    + (s.plan ? '<div class="sec"><h3>✏️ تصحيح تواريخ الاشتراك الحالي (بلا تغيير خطة)</h3>'
     + '<label class="f">تاريخ البدء</label><input class="in" id="sStart" type="date" value="' + esc(s.start_date || "") + '">'
     + '<label class="f">تاريخ الانتهاء</label><input class="in" id="sEnd" type="date" value="' + esc(s.end_date || "") + '">'
-    + '<div class="btnrow" style="margin-top:10px">'
-    + '<button class="btn ghost sm" id="q30">+30 يوم</button>'
-    + '<button class="btn ghost sm" id="q365">+365 يوم</button>'
-    + '<button class="btn ghost sm" id="qPerm">خطة دائمة</button></div>'
     + '<label class="f">ملاحظة</label><input class="in" id="sNote" maxlength="200" value="' + esc(s.note || "") + '">'
-    + '<div class="btnrow" style="margin-top:14px"><button class="btn pri" id="btnSubSave">💾 حفظ ودفع إلى التطبيق</button></div>';
+    + '<div class="btnrow" style="margin-top:10px"><button class="btn ghost" id="btnSubDates">💾 حفظ التصحيح</button></div></div>' : '')
+    + '<div class="sec"><h3>📜 سجل الدفعات</h3>' + paymentsTable(pays) + '</div>';
   return h;
 }
-function wireSubscription(){
-  function setEnd(days){
-    var t = new Date(); t.setDate(t.getDate() + days);
-    $("#sEnd").value = t.toISOString().slice(0, 10);
-    if ($("#sStart") && !$("#sStart").value) $("#sStart").value = new Date().toISOString().slice(0, 10);
-  }
-  $("#q30").addEventListener("click", function(){ $("#sPlan").value = "monthly"; setEnd(30); });
-  $("#q365").addEventListener("click", function(){ $("#sPlan").value = "yearly"; setEnd(365); });
-  $("#qPerm").addEventListener("click", function(){ $("#sPlan").value = "permanent"; $("#sEnd").value = ""; });
-  $("#btnSubSave").addEventListener("click", async function(){
-    var b = $("#btnSubSave"); b.disabled = true;
-    var old = b.textContent; b.textContent = "…";
-    try {
-      var d = await api("/api/companies/" + S.cur.company.id + "/subscription", { method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan: $("#sPlan").value, price: Number($("#sPrice").value || 0),
-                               start_date: $("#sStart").value, end_date: $("#sEnd").value,
-                               note: $("#sNote").value.trim(), push: true }) });
-      S.cur.subscription = d.subscription;
-      S.cur.company.subscription = d.subscription;
-      if (d.push && d.push.ok) toast("حُفظ الاشتراك ودُفع إلى التطبيق ✅");
-      else toast("حُفظ في اللوحة — الدفع فشل: " + ((d.push && d.push.detail) || "؟"), false);
-      renderCompany();
-    } catch(e) { toast(e.message, false); }
-    finally { b.disabled = false; b.textContent = old; }
+function todayStr(){ return new Date().toISOString().slice(0, 10); }
+function paymentsTable(pays){
+  if (!pays.length) return '<div class="empty">لا دفعات بعد — سجّل أول دفعة أعلاه</div>';
+  var h = '<div class="tbl-wrap"><table><thead><tr><th>تاريخ الدفع</th><th>الخطة</th><th>المبلغ</th><th>الطريقة</th><th>الموظف</th><th>الحالة</th><th>المزامنة</th><th></th></tr></thead><tbody>';
+  pays.forEach(function(p){
+    h += '<tr><td>' + esc(p.paid_at || fmtTs(p.created_at)) + '</td><td>' + esc(p.plan_label) + '</td>'
+      + '<td>' + esc(Number(p.amount)) + ' دج</td><td>' + esc(p.method_label) + '</td>'
+      + '<td>' + esc(p.confirmed_by || "—") + '</td>'
+      + '<td>' + (p.status === "confirmed" ? '<span class="badge bg-green">مؤكدة ✓</span>' : '<span class="badge bg-amber">معلّقة — لم تؤكد</span>') + '</td>'
+      + '<td>' + esc(p.sync_label) + '</td>'
+      + '<td>' + (p.status === "confirmed" && p.sync_status !== "synced" ? '<button class="btn ghost sm" data-retry="' + esc(p.id) + '">🔁 مزامنة التطبيق</button>' : '') + '</td></tr>';
   });
+  return h + '</tbody></table></div>';
+}
+function wireSubscription(){
+  var b1 = $("#btnPaySave");
+  if (b1) b1.addEventListener("click", async function(){
+    var plan = $("#pPlan").value;
+    var amount = Number($("#pAmount").value || 0);
+    var method = $("#pMethod").value;
+    var paid_at = $("#pPaidAt").value;
+    var confirmed_by = ($("#pBy").value || "").trim();
+    if (!confirmed_by) { toast("اسم الموظف الذي أكد استلام الدفع إلزامي.", false); return; }
+    b1.disabled = true; var old = b1.textContent; b1.textContent = "…يُسجل";
+    try {
+      var d = await api("/api/companies/" + S.cur.company.id + "/payments", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: plan, amount: amount, method: method, paid_at: paid_at,
+          confirmed_by: confirmed_by,
+          idempotency_key: ("pay-" + S.cur.company.id + "-" + paid_at + "-" + amount + "-" + plan + "-" + confirmed_by).slice(0, 80) }) });
+      if (d.duplicate) { toast(d.message, false); await refreshCompanyTab(); return; }
+      // الخطوة الصريحة الإلزامية — لا تفعيل إلا بتأكيد المالك
+      if (!confirm(d.confirm_question || "تأكيد استلام الدفع وتفعيل الاشتراك الجديد؟")) {
+        toast("سُجّلت الدفعة كـ«معلّقة» — لن تتفعل الخطة حتى التأكيد.", false);
+        await refreshCompanyTab(); return;
+      }
+      var c = await api("/api/payments/" + d.payment.id + "/confirm", { method: "POST" });
+      toast(c.message + " ✅");
+      if (c.sync && c.sync.status === "synced") toast("مثبت في تطبيق الشركة ✓");
+      else if (c.sync && c.sync.status === "unverified") toast("⚠️ " + ((c.push && c.push.detail) || "التطبيق استقبل الإعدادات بلا إيصال تطبيق") + " — حدّث تطبيق الشركة ثم اضغط «مزامنة التطبيق».", false);
+      else if (c.sync && c.sync.status === "failed") toast("⚠️ فشلت المزامنة إلى التطبيق: " + ((c.push && c.push.detail) || "؟") + " — أصلح الاتصال ثم اضغط «مزامنة التطبيق».", false);
+      await refreshCompanyTab();
+    } catch(e) { toast(e.message, false); }
+    finally { b1.disabled = false; b1.textContent = old; }
+  });
+  var bd = $("#btnSubDates");
+  if (bd) bd.addEventListener("click", async function(){
+    bd.disabled = true;
+    try {
+      await api("/api/companies/" + S.cur.company.id + "/subscription", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ start_date: $("#sStart").value, end_date: $("#sEnd").value, note: $("#sNote").value }) });
+      toast("صُحّحت تواريخ الاشتراك الحالي ✅");
+      await refreshCompanyTab();
+    } catch(e) { toast(e.message, false); }
+    finally { bd.disabled = false; }
+  });
+  document.querySelectorAll("[data-retry]").forEach(function(b){
+    b.addEventListener("click", async function(){
+      b.disabled = true;
+      try {
+        var r = await api("/api/payments/" + b.dataset.retry + "/retry-sync", { method: "POST" });
+        toast(r.message + (r.sync && r.sync.status === "synced" ? " ✅" : " — " + ((r.push && r.push.detail) || "")), r.sync && r.sync.status === "synced");
+        await refreshCompanyTab();
+      } catch(e) { toast(e.message, false); b.disabled = false; }
+    });
+  });
+}
+async function refreshCompanyTab(){
+  await openCompany(S.cur.company.id);
+  S.tab = "subscription";
+  renderCompany();
 }
 function tabSettings(){
   var c = S.cur.company;
@@ -2606,6 +3141,23 @@ async function loadAudit(){
     h += '<tr><td>' + esc(fmtTs(a.ts)) + '</td><td><b>' + esc(actionLabel(a.action)) + '</b></td><td>' + (a.company_id ? "#" + a.company_id : "—") + '</td><td class="wrap">' + esc(a.details) + '</td><td dir="ltr">' + esc(a.ip || "—") + '</td></tr>';
   });
   h += '</tbody></table></div></div>'
+    + '<div class="sec"><h3>🔗 سجل التدقيق المتسلسل (ضد العبث)</h3>';
+  try {
+    var hv = await api("/api/audit-chain/verify");
+    var v = hv.verify || {};
+    h += v.ok
+      ? '<div class="note" style="color:#17603c">✅ السلسلة سليمة — ' + (v.entries || 0) + ' سطراً متسلسلاً بالهاش: أي حذف أو تعديل مستقبلي يُكشف فوراً هنا.</div>'
+      : '<div class="note" style="color:#c23b3b">⛔ السلسلة مكسورة عند السطر #' + v.broken_at + ' — هناك عبث في السجل!</div>';
+  } catch(e) { h += '<div class="note">تعذر فحص السلسلة: ' + esc(e.message) + '</div>'; }
+  try {
+    var hcd = await api("/api/audit-chain");
+    var chain = (hcd.chain || []).slice(0, 30);
+    h += '<div class="tbl-wrap"><table><thead><tr><th>#</th><th>الوقت</th><th>الحدث</th><th>الشركة</th><th>التفاصيل</th></tr></thead><tbody>';
+    if (!chain.length) h += '<tr><td colspan="5" class="empty">لا أسطر بعد — تُسجل هنا عمليات الاشتراك والدفع والمزامنة</td></tr>';
+    chain.forEach(function(a){ h += '<tr><td>' + a.id + '</td><td>' + esc(fmtTs(a.ts)) + '</td><td><b>' + esc(actionLabel(a.action)) + '</b></td><td>' + (a.company_id ? "#" + a.company_id : "—") + '</td><td class="wrap">' + esc(chainText(a)) + '</td></tr>'; });
+    h += '</tbody></table></div>';
+  } catch(e) {}
+  h += '</div>'
     + '<div class="sec"><h3>💾 نسخة احتياطية من بيانات اللوحة</h3>'
     + '<div class="note">نزّل نسخة JSON بكل الشركات والصلاحيات والاشتراكات والسجلات واحتفظ بها — '
     + 'تُستعاد في أي وقت أو على أي خادم أو قاعدة جديدة بزر «استعادة». '
@@ -2629,6 +3181,17 @@ async function loadAudit(){
       loadAudit();
     } catch(e) { toast(e.message, false); }
   });
+}
+
+function chainText(a){
+  try {
+    var f = a.after_json ? JSON.parse(a.after_json) : null;
+    if (a.action === "payment_recorded" && f) return "دفعة " + f.amount + " دج — " + (f.method || "؟") + " — " + (f.confirmed_by || "؟") + " (معلّقة حتى التأكيد)";
+    if (a.action === "payment_confirmed" && f) { var s = f.subscription || {}, p = f.payment || {}; return "خطة " + (s.plan || "؟") + " حتى " + (s.end_date || "دائم") + " — دفعة " + (p.amount != null ? p.amount + " دج" : "—"); }
+    if (a.action === "payment_sync_ok" && f) return "مثبت في التطبيق — " + (f.detail || "");
+    if (a.action === "payment_sync_fail" && f) return (f.detail || "فشل");
+  } catch(e) {}
+  return (a.entity || "");
 }
 
 /* ── حساب المالك (خ7) ── */
@@ -2689,14 +3252,18 @@ document.addEventListener("DOMContentLoaded", async function(){
     var me = await api("/api/me");
     $("#meName").textContent = me.username;
     $("#ver").textContent = me.version;
-    if (me.db_ok === false || me.degraded === true) {           // خ4/خ7: شريط تحذير حالة القاعدة أعلى اللوحة
+    if (me.db_ok === false || me.degraded === true || me.ephemeral === true) {  // خ4/خ7/خ11: شريط تحذير حالة القاعدة
       var w = $("#dbwarn");
       w.hidden = false;
-      w.textContent = me.degraded
-        ? "⚠️ قاعدة اللوحة غير موصولة — تعمل اللوحة على تخزين مؤقت تُمسح بياناته بأول إعادة نشر، وكل عمليات الإضافة والتعديل والاستعادة معطّلة الآن حمايةً من ضياع البيانات. صحّح PANEL_DB_URL في Render ثم أعد النشر. السبب: "
-          + (me.db_error || "غير معروف")
-        : "قاعدة اللوحة غير موصولة — البيانات تُمسح بالنشر حتى يُصلح PANEL_DB_URL. السبب: "
+      if (me.degraded) {
+        w.textContent = "⚠️ قاعدة اللوحة غير موصولة — تعمل اللوحة على تخزين مؤقت تُمسح بياناته بأول إعادة نشر، وكل عمليات الإضافة والتعديل والاستعادة معطّلة الآن حمايةً من ضياع البيانات. صحّح PANEL_DB_URL في Render ثم أعد النشر. السبب: "
           + (me.db_error || "غير معروف");
+      } else if (me.ephemeral) {
+        w.textContent = "⚠️ وضع مؤقت — قاعدة اللوحة الدائمة غير موصولة (PANEL_DB_URL غير مضبوط). كل إضافة أو تعديل مرفوض الآن حمايةً من فقدان بياناتك: القرص المؤقت يُمسح بالنشر أو السبات — وهذا سبب فقدان بياناتك سابقاً. الخطوات: قاعدة مجانية في neon.tech ← انسخ رابط postgresql:// ← Render ← Environment ← أضف PANEL_DB_URL ← Save ← أعد النشر. حتى ذلك تبقى القراءة متاحة — نزّل النسخة الاحتياطية الآن من تبويب السجل.";
+      } else {
+        w.textContent = "قاعدة اللوحة غير موصولة — البيانات تُمسح بالنشر حتى يُصلح PANEL_DB_URL. السبب: "
+          + (me.db_error || "غير معروف");
+      }
     }
     nav("overview");
   } catch(e) { toast(e.message, false); }
