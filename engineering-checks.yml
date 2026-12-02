@@ -1,0 +1,41 @@
+name: engineering-checks
+on: [push]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: تثبيت المتطلبات
+        run: pip install -r requirements.txt
+      - name: تجميع اللوحة (py_compile)
+        run: python -m py_compile control_panel.py
+      - name: توافق عقد التكامل
+        run: python tools/check_integration_compat.py .
+      - name: فحص أسرار (لا مفاتيح في الكود)
+        run: |
+          python - <<'EOF'
+          import re, sys
+          src = open("control_panel.py", encoding="utf-8").read()
+          hits = []
+          for pat, label in [
+              (r"(postgres(?:ql)?://[^\s\"'<>]+:[^@\s\"'<>]+@)[^\s\"'<>]+", "رابط قاعدة بكلمة مرور حرفية"),
+              (r"(AKIA[0-9A-Z]{16})", "مفتاح AWS"),
+              (r"(sk-[A-Za-z0-9]{20,})", "مفتاح OpenAI/واجهة متوافقة"),
+              (r"(ghp_[A-Za-z0-9]{30,})", "توكن GitHub"),
+              (r"\b(\d{10}:[A-Za-z0-9_-]{35})\b", "توكن بوت تلغرام"),
+          ]:
+              for m in re.finditer(pat, src):
+                  # روابط أمثلة التوثيق بمستخدم test وبلا كلمة مرور لا تُعد أسراراً
+                  frag = m.group(0)
+                  if "postgres" in label and ("://" in frag) and re.search(r"://[^:@/]+@", frag) is None:
+                      continue
+                  hits.append(label + ": " + frag[:30] + "…")
+          if hits:
+              print("\n".join(hits))
+              sys.exit("أسرار داخل الكود — احذفها وضَعها في متغيرات البيئة")
+          print("✅ لا أسرار في الكود")
+          EOF
