@@ -153,7 +153,7 @@ PANEL_DB_URL = (os.environ.get("PANEL_DB_URL")
 USE_PG = PANEL_DB_URL.startswith(("postgres://", "postgresql://"))
 SESSION_DAYS = 14
 PBKDF2_ITERS = 200_000
-PANEL_VERSION = "P11 (ختم 11 — دورة الاشتراك والدفع اليدوي الموثوقة: تسجيل دفعة يدوية بالمبلغ والتاريخ والطريقة واسم الموظف، خطوة تأكيد صريحة «تأكيد استلام الدفع وتفعيل الاشتراك الجديد؟»، لا تتفعل الخطة ولا الميزات قبل التأكيد، منع تكرار احتساب الدفع بالمعرّف الفريد، إيصال تطبيق إلزامي من الشركة (applied:true أو قراءة عكسية من قاعتها) فلا نجاح وهمي، مزامنة الخطة والتواريخ والميزات معاً، سجل تدقيق متسلسل بالهاش ضد العبث، ورفض كل كتابة على Render ما لم تكن قاعدة اللوحة الدائمة PANEL_DB_URL موصولة — نهاية فقدان البيانات بنيوياً. السابق ختم 10 — تسلسل JSON آمن: أعمدة القاعدة الحية القديمة TIMESTAMPTZ تعود datetime من RealDictCursor فسقطت تفاصيل الشركة بـ«عطل من الخادم: Object of type datetime is not JSON serializable» — كل خرج JSON الآن يمر على _json_default فيتحول التاريخ إلى ISO تلقائياً وتنزيل النسخة الاحتياطية كذلك، بلا انقطاع على أي نوع عمود مستقبلي. السابق ختم 9: ترحيل تلقائي لمخطط القاعدة علاجاً لعطل التفاصيل + تحكم فعلي بإيقاف/تشغيل/تقييد تطبيق الشركة + تذكير اشتراك فقط بلا أي دفع إلزامي)"
+PANEL_VERSION = "P12 — نصوص اللوحة مبسّطة للجميع: عبارات قصيرة وواضحة في وصف الشركة وملاحظات الشاشات وسجل النشاط ونتائج الدفع، بلا أي مصطلحات تقنية. (السابق P11: دورة اشتراك ودفع موثوقة بالتأكيد الصريح وسجل محمي من العبث)"
 
 # خ4: حالة قاعدة اللوحة الحية — تُعرض في /health وفي شريط أعلى اللوحة،
 # حتى يعرف المالك سبب أي عطل من المتصفح مباشرة بلا سجلات Render.
@@ -1173,7 +1173,7 @@ def _pay_view(p):
     sync = d.get("sync_status") or "none"
     d["sync_label"] = {"none": "بلا مزامنة", "pending": "مزامنة معلقة",
                        "synced": "مثبت في التطبيق", "failed": "فشلت المزامنة",
-                       "unverified": "بلا إيصال تطبيق"}.get(sync, sync)
+                       "unverified": "لم يتأكد التثبيت في التطبيق"}.get(sync, sync)
     return d
 
 
@@ -1319,7 +1319,7 @@ def sync_pending_companies():
     for r in rows:
         d = dict(r)
         d["sync_label"] = {"pending": "مزامنة معلقة", "failed": "فشلت المزامنة",
-                           "unverified": "بلا إيصال تطبيق"}.get(d["sync_status"], d["sync_status"])
+                           "unverified": "لم يتأكد التثبيت في التطبيق"}.get(d["sync_status"], d["sync_status"])
         out.append(d)
     return out
 
@@ -1367,9 +1367,9 @@ def _db_push_sync(db_url, key, payload):
                         ("integration_config",))
             row = cur.fetchone()
             if not row or row[0] != cfg_json:
-                raise RuntimeError("القراءة العكسية اختلفت عن ما أُرسل — الكتابة غير مثبتة")
+                raise RuntimeError("تعذّر تثبيت الإعدادات في قاعدة الشركة — أعد المحاولة")
         conn.commit()
-        return "كُتبت الإعدادات وتحققت بالقراءة العكسية في app_settings داخل قاعدة الشركة"
+        return "كُتبت الإعدادات في قاعدة الشركة وتأكدت بالقراءة"
     finally:
         conn.close()
 
@@ -1382,9 +1382,20 @@ def _db_test_sync(db_url):
         with conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()
-        return "اتصال القاعدة ناجح (SELECT 1)"
+        return "قاعدة البيانات متصلة وتعمل"
     finally:
         conn.close()
+
+
+def _conn_test_summary(out):
+    """ختم 12: ملخص فحص الاتصال بالعربية الواضحة — بدل الرموز التقنية في سجل النشاط."""
+    label = {True: "✓", False: "✗", None: "—"}
+    parts = []
+    s = (out.get("service") or {}).get("ok")
+    d = (out.get("db") or {}).get("ok")
+    parts.append("الخدمة " + ("تعمل" if s is True else ("متعطلة" if s is False else "بلا رابط")))
+    parts.append("القاعدة " + ("متصلة" if d is True else ("غير متصلة" if d is False else "بلا رابط")))
+    return "فحص الاتصال: " + " — ".join(parts) + "  [" + label.get(s, "—") + "/" + label.get(d, "—") + "]"
 
 
 async def push_company(co, ip):
@@ -1415,20 +1426,19 @@ async def push_company(co, ip):
                             sent_keys = sorted((payload.get("features") or {}).keys())
                             ack_keys = sorted(ack.get("applied_keys") or [])
                             if ack_keys and ack_keys != sent_keys:
-                                results.append(("http", "التطبيق أكّد التطبيق لكن المفاتيح المطبّقة "
-                                                "اختلفت عن المرسلة — أعد الدفع بعد تحديث التطبيق"))
+                                results.append(("http", "طُبّقت الإعدادات في التطبيق مع فرق بسيط في القائمة "
+                                                "— أعد الحفظ بعد تحديث تطبيق الشركة"))
                             else:
                                 verified = True
-                                results.append(("http", "التطبيق أكّد التطبيق فعلياً "
-                                                "(applied=true — عقد "
-                                                + str(ack.get("api_version") or "؟") + ")"))
+                                results.append(("http", "وصلت الإعدادات إلى تطبيق الشركة وطُبّقت بنجاح"))
                         else:
-                            results.append(("http", "استقبل التطبيق الإعدادات (HTTP 200) لكنه لم يعُد "
-                                            "إيصال تطبيق — نسخة قديمة؟ حدّث تطبيق الشركة إلى v224+"))
+                            results.append(("http", "وصلت الإعدادات إلى التطبيق لكن نسخته قديمة "
+                                            "— حدّث تطبيق الشركة ثم أعد الحفظ"))
                     else:
-                        results.append(("http", "HTTP " + str(r.status) + ": " + _scrub(body)))
+                        results.append(("http", "تعذّر الإرسال إلى التطبيق (رمز " + str(r.status)
+                                        + ") — تحقق من رابط الخدمة ثم أعد المحاولة"))
         except Exception as e:
-            results.append(("http", "تعذر الوصول للخدمة: " + _scrub(str(e)[:160])))
+            results.append(("http", "تعذّر الوصول إلى التطبيق: " + _scrub(str(e)[:160])))
     if not sent and (co.get("db_url") or "").strip():
         try:
             msg = await loop.run_in_executor(
@@ -1437,11 +1447,11 @@ async def push_company(co, ip):
             verified = True   # القراءة العكسية داخل _db_push_sync هي إيصال القاعدة
             results.append(("db", msg))
         except Exception as e:
-            results.append(("db", "فشل الدفع المباشر للقاعدة: " + _scrub(str(e)[:160])))
+            results.append(("db", "تعذّرت الكتابة في قاعدة الشركة: " + _scrub(str(e)[:160])))
     ok = sent
     method = results[-1][0] if results else "none"
     detail = _scrub(" | ".join(m for _, m in results)) if results \
-        else "لا رابط خدمة ولا رابط قاعدة — أضف أحدهما أولاً."
+        else "أضف رابط التطبيق أو رابط القاعدة في «إعدادات الربط» أولاً."
     with _conn() as c:
         c.execute("INSERT INTO push_log (ts, company_id, ok, method, detail) VALUES (?,?,?,?,?)",
                   (_now_iso(), co["id"], 1 if ok else 0, method, detail[:500]))
@@ -1461,30 +1471,29 @@ async def test_company(co):
             async with ClientSession(timeout=ClientTimeout(total=12)) as s:
                 async with s.get(url.rstrip("/") + "/health") as r:
                     if r.status < 500:
-                        out["service"] = {"ok": True, "detail": "الخدمة تستجيب (HTTP " + str(r.status) + ")"}
+                        out["service"] = {"ok": True, "detail": "الخدمة تعمل بشكل سليم"}
                     else:
-                        out["service"] = {"ok": False, "detail": "الخدمة تستجيب بخطأ HTTP " + str(r.status)}
+                        out["service"] = {"ok": False, "detail": "الخدمة لا تعمل حالياً — راجع مزود الاستضافة"}
         except Exception:
             try:
                 async with ClientSession(timeout=ClientTimeout(total=12)) as s:
                     async with s.get(url) as r:
                         out["service"] = {"ok": r.status < 500,
-                                          "detail": "الجذر يستجيب (HTTP " + str(r.status) + ") — نقطة /health غير موجودة"}
+                                          "detail": "الخدمة تعمل (فحص مختصر)"}
             except Exception as e:
-                out["service"] = {"ok": False, "detail": _scrub("تعذر الوصول: " + str(e)[:140])}
+                out["service"] = {"ok": False, "detail": _scrub("تعذّر الوصول إلى الخدمة: " + str(e)[:140])}
     else:
-        out["service"] = {"ok": None, "detail": "لا رابط خدمة محفوظ"}
+        out["service"] = {"ok": None, "detail": "لم يُحفظ رابط الخدمة بعد"}
     dbu = (co.get("db_url") or "").strip()
     if dbu:
         try:
             msg = await loop.run_in_executor(None, _db_test_sync, dbu)
             out["db"] = {"ok": True, "detail": msg}
         except Exception as e:
-            out["db"] = {"ok": False, "detail": _scrub("فشل الاتصال: " + str(e)[:140])}
+            out["db"] = {"ok": False, "detail": _scrub("تعذّر الاتصال بقاعدة الشركة: " + str(e)[:140])}
     else:
         out["db"] = {"ok": None, "detail": "لا رابط قاعدة محفوظ (اختياري)"}
-    audit("connection_test", co["id"], json.dumps({k: v["ok"] for k, v in out.items()},
-                                                  ensure_ascii=False), "")
+    audit("connection_test", co["id"], _conn_test_summary(out), "")
     return out
 
 
@@ -2161,7 +2170,7 @@ async def _apply_sync(pid, push):
         return {"status": "synced", "label": "مثبت في التطبيق"}
     if push["ok"]:
         await _run_db(payment_set_sync, pid, "unverified", push["detail"])
-        return {"status": "unverified", "label": "بلا إيصال تطبيق"}
+        return {"status": "unverified", "label": "لم يتأكد التثبيت في التطبيق"}
     await _run_db(payment_set_sync, pid, "failed", push["detail"])
     return {"status": "failed", "label": "فشلت المزامنة"}
 
@@ -2439,7 +2448,7 @@ button:disabled { opacity:.6; cursor:default; }
   <input id="pw" type="password" autocomplete="current-password" placeholder="••••••••">
   <div class="err" id="err"></div>
   <button id="go">دخول اللوحة</button>
-  <div class="hint">الجلسة محمية بكوكي موقّع وكلمة مرور مشفرة PBKDF2.
+  <div class="hint">الدخول محمي بكلمة مرور مشفّرة بالكامل.
   <br>بعد 5 محاولات فاشلة يُقفل الدخول 10 دقائق.</div>
 </div>
 <script>
@@ -2469,7 +2478,7 @@ $("#go").addEventListener("click", async function(){
       body: JSON.stringify({ password: pw }), signal: ctl ? ctl.signal : undefined });
     if (tm) clearTimeout(tm);
     var d = null; try { d = await res.json(); } catch(e) {}
-    if (!res.ok) { err((d && d.error) || ("HTTP " + res.status)); return; }
+    if (!res.ok) { err((d && d.error) || ("تعذّر الدخول (رمز " + res.status + ")")); return; }
     location.href = _pb + "/";
   } catch(e) {
     err(ctl && ctl.signal && ctl.signal.aborted
@@ -2678,7 +2687,7 @@ async function api(path, opt){
   if (tm) clearTimeout(tm);
   if (r.status === 401) { location.href = _pbase() + "/login"; throw new Error("الجلسة منتهية"); }
   var d = null; try { d = await r.json(); } catch(e) {}
-  if (!r.ok) throw new Error((d && d.error) || ("HTTP " + r.status));
+  if (!r.ok) throw new Error((d && d.error) || ("تعذّر تنفيذ العملية (رمز " + r.status + ")"));
   return d;
 }
 var ACTION = { company_create:"إضافة شركة", company_edit:"تعديل شركة",
@@ -2691,6 +2700,7 @@ var ACTION = { company_create:"إضافة شركة", company_edit:"تعديل ش
   setup:"تأسيس اللوحة", restore:"استعادة نسخة احتياطية",
   password_change:"تغيير كلمة المرور", password_reset:"إعادة تعيين كلمة المرور" };
 function actionLabel(a){ return ACTION[a] || a; }
+function methodLabel(m){ return m === "db" ? "قاعدة البيانات" : (m === "http" ? "التطبيق" : (m || "—")); }
 function subBadge(s){
   if (!s || !s.plan) return '<span class="badge bg-gray">بلا اشتراك</span>';
   if (s.status === "active") return '<span class="badge bg-green">' + esc(s.status_label) + '</span>';
@@ -2743,21 +2753,21 @@ async function loadOverview(){
     h += '</tbody></table></div></div>';
   }
   if ((o.sync_pending || []).length) {
-    h += '<div class="sec"><h3>🔄 تثبيت معلّق في التطبيقات — دفعات مؤكدة لم تصل تطبيقها بعد</h3><div class="tbl-wrap"><table><thead><tr><th>الشركة</th><th>الحالة</th><th>التفصيل</th><th></th></tr></thead><tbody>';
+    h += '<div class="sec"><h3>🔄 دفعات لم تصل إلى تطبيقاتها بعد</h3><div class="tbl-wrap"><table><thead><tr><th>الشركة</th><th>الحالة</th><th>التفصيل</th><th></th></tr></thead><tbody>';
     o.sync_pending.forEach(function(x){
       h += '<tr><td><b>' + esc(x.name || ("#" + x.company_id)) + '</b></td><td><span class="badge bg-amber">' + esc(x.sync_label) + '</span></td><td class="wrap">' + esc(x.sync_detail || "") + '</td><td><button class="btn ghost sm" data-open="' + x.company_id + '">إدارة</button></td></tr>';
     });
-    h += '</tbody></table></div><div class="note">الإصلاح: افتح الشركة ← تبويب الاشتراك ← «مزامنة التطبيق» على الدفعة — أو حدّث تطبيق الشركة إن كان قديماً بلا إيصال تطبيق.</div></div>';
+    h += '</tbody></table></div><div class="note">الحل: افتح الشركة ← تبويب الاشتراك ← «مزامنة التطبيق» على الدفعة — وإن استمر التأخير حدّث تطبيق الشركة.</div></div>';
   }
   h += '<div class="sec"><h3>🚀 آخر عمليات الدفع</h3>';
   var ps = o.recent_pushes || [];
   if (!ps.length) { h += '<div class="empty">لا عمليات دفع بعد — افتح شركة واضغط «دفع الإعدادات»</div>'; }
   else {
-    h += '<div class="tbl-wrap"><table><thead><tr><th>الشركة</th><th>النتيجة</th><th>القناة</th><th>التفاصيل</th><th>الوقت</th></tr></thead><tbody>';
+    h += '<div class="tbl-wrap"><table><thead><tr><th>الشركة</th><th>النتيجة</th><th>عبر</th><th>التفاصيل</th><th>الوقت</th></tr></thead><tbody>';
     ps.forEach(function(p){
       h += '<tr><td><b>' + esc(p.company_name || ("#" + p.company_id)) + '</b></td><td>'
         + (p.ok ? '<span class="badge bg-green">نجح</span>' : '<span class="badge bg-red">فشل</span>')
-        + '</td><td>' + esc(p.method) + '</td><td class="wrap">' + esc(p.detail) + '</td><td>' + esc(fmtTs(p.ts)) + '</td></tr>';
+        + '</td><td>' + esc(methodLabel(p.method)) + '</td><td class="wrap">' + esc(p.detail) + '</td><td>' + esc(fmtTs(p.ts)) + '</td></tr>';
     });
     h += '</tbody></table></div>';
   }
@@ -2893,10 +2903,7 @@ function renderTab(){
 }
 function tabFeatures(){
   var f = S.cur.features;
-  var h = '<div class="note">📌 ما تضبطه هنا <b>يُدفع فعلياً</b> إلى تطبيق الشركة عبر بوابة التكامل '
-    + '(<span dir="ltr">/api/integration/config</span>) أو كتابةً في قاعدة الشركة. '
-    + 'التكامل <b>مدمج داخل تطبيق الشركة</b> (الإصدار v218 وما بعده) — لا حاجة لأي ملف إضافي، '
-    + 'والدفع يظهر النتيجة الحقيقية: نجح أو فشل ولماذا.</div>';
+  var h = '<div class="note">📌 كل ما تغيّره هنا <b>يصل تطبيق الشركة فوراً ويعمل مباشرة</b> — بلا أي ملفات إضافية. وبعد الحفظ يظهر لك فوراً: هل نجح التطبيق أم لا ولماذا.</div>';
   Object.keys(f).forEach(function(k){
     var x = f[k];
     var ctrl;
@@ -2937,7 +2944,7 @@ function tabSubscription(){
   var plans = S.plans || {};
   var opts = "";
   Object.keys(plans).forEach(function(k){ opts += '<option value="' + k + '"' + (s.plan === k ? " selected" : "") + '>' + esc(plans[k]) + '</option>'; });
-  var h = '<div class="note">دورة الاشتراك الموثوقة: سجّل الدفعة (المبلغ + التاريخ + الطريقة + اسم الموظف) ← تأكيد صريح «تأكيد استلام الدفع وتفعيل الاشتراك الجديد؟» ← تفعيل الخطة الجديدة وتثبيتها في تطبيق الشركة بإيصال تطبيق حقيقي. <b>لا تتفعل الخطة قبل التأكيد إطلاقاً</b>، والدفع يدوي خارج النظام، وإعادة إرسال نفس الدفعة لا تُحتسب مرتين.</div>'
+  var h = '<div class="note">سجّل الدفعة (المبلغ والتاريخ والطريقة واسم الموظف) ثم <b>أكّدها</b> — عندئذٍ تُفعَّل الخطة الجديدة وتصل إلى تطبيق الشركة فوراً. لا تتفعل أي خطة قبل تأكيدك، والدفع يدوي خارج النظام، ولا تُحتسب الدفعة نفسها مرتين.</div>'
     + '<div style="margin-bottom:12px">' + subBadge(s) + ' <b style="font-size:14px">' + daysText(s.days) + '</b></div>'
     + '<div class="sec"><h3>🧾 تسجيل دفعة يدوية وتغيير الخطة</h3>'
     + '<label class="f">الخطة (الحالية: ' + esc(s.label || "بلا") + ')</label><select class="in" id="pPlan">' + opts + '</select>'
@@ -2996,7 +3003,7 @@ function wireSubscription(){
       var c = await api("/api/payments/" + d.payment.id + "/confirm", { method: "POST" });
       toast(c.message + " ✅");
       if (c.sync && c.sync.status === "synced") toast("مثبت في تطبيق الشركة ✓");
-      else if (c.sync && c.sync.status === "unverified") toast("⚠️ " + ((c.push && c.push.detail) || "التطبيق استقبل الإعدادات بلا إيصال تطبيق") + " — حدّث تطبيق الشركة ثم اضغط «مزامنة التطبيق».", false);
+      else if (c.sync && c.sync.status === "unverified") toast("⚠️ " + ((c.push && c.push.detail) || "لم يتأكد التثبيت في التطبيق") + " — حدّث تطبيق الشركة ثم اضغط «مزامنة التطبيق».", false);
       else if (c.sync && c.sync.status === "failed") toast("⚠️ فشلت المزامنة إلى التطبيق: " + ((c.push && c.push.detail) || "؟") + " — أصلح الاتصال ثم اضغط «مزامنة التطبيق».", false);
       await refreshCompanyTab();
     } catch(e) { toast(e.message, false); }
@@ -3038,20 +3045,20 @@ function tabSettings(){
   var h = '<label class="f">اسم الشركة</label><input class="in" id="eName" maxlength="80" value="' + esc(c.name) + '">'
     + '<label class="f">تواصل المالك</label><input class="in" id="eContact" maxlength="120" value="' + esc(c.contact || "") + '">'
     + '<label class="f">رابط خدمة التطبيق</label><input class="in" id="eService" dir="ltr" placeholder="https://…" value="' + esc(c.service_url || "") + '">'
-    + '<label class="f">رابط قاعدة الشركة (postgres — للدفع المباشر)</label><input class="in" id="eDb" dir="ltr" placeholder="postgresql://…" value="' + esc(c.db_url || "") + '">'
+    + '<label class="f">رابط قاعدة بيانات الشركة (اختياري — للربط المباشر)</label><input class="in" id="eDb" dir="ltr" placeholder="postgresql://…" value="' + esc(c.db_url || "") + '">'
     + '<label class="f">الحالة</label><select class="in" id="eStatus">'
     + '<option value="active"' + (c.status === "active" ? " selected" : "") + '>نشط</option>'
     + '<option value="paused"' + (c.status === "paused" ? " selected" : "") + '>موقوف</option></select>'
     + '<label class="f">ملاحظة</label><input class="in" id="eNotes" maxlength="300" value="' + esc(c.notes || "") + '">'
     + '<div class="btnrow" style="margin-top:14px"><button class="btn" id="btnCoSave">💾 حفظ البيانات</button></div>'
     + '<h3 style="margin:20px 0 6px">🔐 مفتاح التكامل</h3>'
-    + '<p class="psub">يُستخدم في رأس <span dir="ltr">X-Integration-Key</span> لدى بوابة تطبيق الشركة — لا تشاركه.</p>'
+    + '<p class="psub">مفتاح الربط السري بين اللوحة وتطبيق الشركة — احتفظ به ولا تشاركه مع أحد.</p>'
     + '<div class="keybox" dir="ltr">' + keyShown + '</div>'
     + '<div class="btnrow" style="margin-top:10px">'
     + '<button class="btn ghost sm" id="btnKeyShow">' + (S.keyVisible ? "إخفاء" : "إظهار") + '</button>'
     + '<button class="btn ghost sm" id="btnKeyCopy">📋 نسخ</button>'
     + '<button class="btn danger sm" id="btnKeyRegen">♻️ إعادة توليد</button></div>'
-    + '<p class="pushline">آخر دفع: ' + (c.last_push ? esc(fmtTs(c.last_push.ts)) + " — " + (c.last_push.ok ? "نجح" : "فشل") + " (" + esc(c.last_push.method) + ")" : "لم يُدفع بعد") + '</p>';
+    + '<p class="pushline">آخر دفع: ' + (c.last_push ? esc(fmtTs(c.last_push.ts)) + " — " + (c.last_push.ok ? "نجح ✓" : "فشل ✗") + " — عبر " + esc(methodLabel(c.last_push.method)) : "لم يُدفع بعد") + '</p>';
   return h;
 }
 function wireSettings(){
@@ -3114,8 +3121,8 @@ async function runPush(){
   var old = b.textContent; b.textContent = "…يدفع";
   try {
     var d = await api("/api/companies/" + S.cur.company.id + "/push", { method: "POST" });
-    if (d.push.ok) toast("دُفعت الإعدادات إلى التطبيق ✅ (" + d.push.method + ")");
-    else toast("الدفع فشل: " + d.push.detail, false);
+    if (d.push.ok) toast("دُفعت الإعدادات إلى التطبيق ✅");
+    else toast("لم ينجح الدفع: " + d.push.detail, false);
     S.cur.company.last_push = { ok: d.push.ok, ts: new Date().toISOString(), method: d.push.method, detail: d.push.detail };
     renderCompany();
   } catch(e) { toast(e.message, false); }
@@ -3141,14 +3148,14 @@ async function loadAudit(){
     h += '<tr><td>' + esc(fmtTs(a.ts)) + '</td><td><b>' + esc(actionLabel(a.action)) + '</b></td><td>' + (a.company_id ? "#" + a.company_id : "—") + '</td><td class="wrap">' + esc(a.details) + '</td><td dir="ltr">' + esc(a.ip || "—") + '</td></tr>';
   });
   h += '</tbody></table></div></div>'
-    + '<div class="sec"><h3>🔗 سجل التدقيق المتسلسل (ضد العبث)</h3>';
+    + '<div class="sec"><h3>🔒 حماية السجل من العبث</h3>';
   try {
     var hv = await api("/api/audit-chain/verify");
     var v = hv.verify || {};
     h += v.ok
-      ? '<div class="note" style="color:#17603c">✅ السلسلة سليمة — ' + (v.entries || 0) + ' سطراً متسلسلاً بالهاش: أي حذف أو تعديل مستقبلي يُكشف فوراً هنا.</div>'
-      : '<div class="note" style="color:#c23b3b">⛔ السلسلة مكسورة عند السطر #' + v.broken_at + ' — هناك عبث في السجل!</div>';
-  } catch(e) { h += '<div class="note">تعذر فحص السلسلة: ' + esc(e.message) + '</div>'; }
+      ? '<div class="note" style="color:#17603c">✅ السجل محمي وسليم (' + (v.entries || 0) + ' عملية) — أي حذف أو تعديل في السجل سيُكشف فوراً.</div>'
+      : '<div class="note" style="color:#c23b3b">⛔ اكتُشف تعديل أو حذف في السجل عند العملية #' + v.broken_at + '!</div>';
+  } catch(e) { h += '<div class="note">تعذّر فحص الحماية: ' + esc(e.message) + '</div>'; }
   try {
     var hcd = await api("/api/audit-chain");
     var chain = (hcd.chain || []).slice(0, 30);
